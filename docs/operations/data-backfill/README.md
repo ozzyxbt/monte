@@ -159,6 +159,31 @@ PYTHONPATH=src python3 scripts/market_data/backfill.py run \
   --segment-seconds 900
 ```
 
+## Tardis
+
+- **Range:** timestamps. No block, RPC, or checkpoint options.
+- **Data:** Tardis downloadable CSV datasets (`incremental_book_L2`, `trades`,
+  and `book_ticker`) across all 13 supported crypto venues (Binance, Bitget,
+  Bybit, Coinbase, Crypto.com, Gate.io, Hyperliquid, Kraken, KuCoin, Lighter,
+  OKX, Polymarket, and Upbit), written to `{MARKET_DATA_ROOT}/tardis/<exchange>/events/<symbol>/`
+  with 1-minute periodic snapshots and canonical `monte` instrument IDs in each
+  segment's `market_definition` header. Store under dedicated colo `trds` so
+  Tardis's GCP Tokyo collector clock never mixes with live `fal`/`tok` colos.
+  See [Tardis.dev](../../venues/market-data/tardis.md).
+- **`TARDIS_API_KEY`:** optional for free 1st-of-month UTC sample days; required
+  for all other dates.
+- **Recorded instruments entry shape:** `{"instruments": [{"exchange": "binance-futures", "symbol": "BTCUSDT"}]}`.
+
+```bash
+MARKET_DATA_RECORDED_INSTRUMENTS=/path/to/tardis-instruments.json \
+PYTHONPATH=src python3 scripts/market_data/backfill.py run \
+  --exchange tardis \
+  --start 2026-12-01T00:00:00Z \
+  --end 2026-12-01T01:00:00Z \
+  --market-data-root /data/market_data/trds \
+  --segment-seconds 900
+```
+
 ## References
 
 - [Live recording setup](../recorder-setup/README.md): recorder settings and the

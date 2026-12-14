@@ -1,0 +1,405 @@
+//! End-to-end tests for Tardis CSV backfill -> Avro segments -> replay.
+
+use super::config::BackfillConfig;
+use super::run_backfill;
+use crate::replay::HistoricalMarketDataReader;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use monte_core::{InstrumentId, Side};
+use monte_engine::{
+    LevelUpdate, MarketDataUpdatePayload, PublicTradeUpdate, SnapshotUpdate,
+};
+use monte_venues::tardis::{
+    DEFINITION_SCHEMA_VERSION, MarketDefinition, MarketKind, TardisExchange,
+};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn write_gz(path: &Path, contents: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = File::create(path).unwrap();
+    let mut enc = GzEncoder::new(file, Compression::default());
+    enc.write_all(contents.as_bytes()).unwrap();
+    enc.finish().unwrap();
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "monte-tardis-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn backfill_and_replay_binance_with_bbo_overlay_and_trades() {
+    let tmp = TempDir::new("binance");
+    let datasets_root = tmp.0.join("datasets");
+    let market_data_root = tmp.0.join("market_data");
+
+    // 2026-12-01 00:00:00 UTC in microseconds = 1_796_083_200_000_000
+    let day_start_us: i64 = 1_796_083_200_000_000;
+    // Start backfill 10 seconds into the day to exercise mid-day LocalBook seeding.
+    let write_start_ns = (day_start_us + 10_000_000) * 1_000;
+    let write_end_ns = (day_start_us + 140_000_000) * 1_000;
+
+    let l2_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n\
+         binance-futures,BTCUSDT,{t0},{t0},true,bid,100.0,5.0\n\
+         binance-futures,BTCUSDT,{t0},{t0},true,bid,99.5,3.0\n\
+         binance-futures,BTCUSDT,{t0},{t0},true,ask,100.5,4.0\n\
+         binance-futures,BTCUSDT,{t0},{t0},true,ask,101.0,6.0\n\
+         binance-futures,BTCUSDT,{t5},{t5},false,bid,100.0,7.0\n\
+         binance-futures,BTCUSDT,{t12},{t12},false,ask,100.5,2.5\n\
+         binance-futures,BTCUSDT,{t80},{t80},false,bid,99.5,0.0\n",
+        t0 = day_start_us + 1_000_000,
+        t5 = day_start_us + 5_000_000,
+        t12 = day_start_us + 12_000_000,
+        t80 = day_start_us + 80_000_000,
+    );
+    let bbo_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,ask_amount,ask_price,bid_price,bid_amount\n\
+         binance-futures,BTCUSDT,{t11},{t11},2.5,100.5,100.2,1.5\n\
+         binance-futures,BTCUSDT,{t11_stale},{t12_recv},1.0,100.6,100.0,1.0\n",
+        t11 = day_start_us + 11_000_000,
+        // Venue timestamp earlier than t12 depth update -> must be dropped as stale.
+        t11_stale = day_start_us + 11_500_000,
+        t12_recv = day_start_us + 12_500_000,
+    );
+    let trades_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,id,side,price,amount\n\
+         binance-futures,BTCUSDT,{t15},{t15},42,buy,100.5,0.5\n",
+        t15 = day_start_us + 15_000_000,
+    );
+
+    write_gz(
+        &datasets_root.join("binance-futures/incremental_book_L2/2026/12/01/BTCUSDT.csv.gz"),
+        &l2_csv,
+    );
+    write_gz(
+        &datasets_root.join("binance-futures/book_ticker/2026/12/01/BTCUSDT.csv.gz"),
+        &bbo_csv,
+    );
+    write_gz(
+        &datasets_root.join("binance-futures/trades/2026/12/01/BTCUSDT.csv.gz"),
+        &trades_csv,
+    );
+
+    let def = MarketDefinition {
+        schema_version: DEFINITION_SCHEMA_VERSION,
+        instrument: "BINANCE.BTCUSDTP".to_owned(),
+        tardis_exchange: TardisExchange::BinanceFutures,
+        tardis_symbol: "BTCUSDT".to_owned(),
+        kind: MarketKind::Perp,
+        base: None,
+        quote: None,
+    };
+    let config = BackfillConfig::for_definition(
+        market_data_root.join("tardis"),
+        format!("file://{}", datasets_root.display()),
+        write_start_ns,
+        write_end_ns,
+        Some(Duration::from_secs(900)),
+        def,
+        true,
+        true,
+    )
+    .unwrap();
+    run_backfill(config).await.unwrap();
+
+    let reader = HistoricalMarketDataReader::new(Some(market_data_root)).unwrap();
+    let instrument = InstrumentId::new("BINANCE.BTCUSDTP");
+    let packets = reader
+        .load_packets(&instrument, write_start_ns as u64, write_end_ns as u64)
+        .unwrap();
+
+    // Expect:
+    // 1) Initial seeded snapshot at write_start_ns with bid 100.0 @ 7.0 (from t5 delta!)
+    // 2) BBO overlay at t11 setting bid 100.2 @ 1.5, ask 100.5 @ 2.5
+    // 3) L2Update at t12 reconciling 100.2 back to 0.0 and setting ask 100.5 @ 2.5
+    // 4) Stale BBO at t12_recv (venue ts < t12) dropped!
+    // 5) Trade at t15 (buy 0.5 @ 100.5)
+    // 6) Periodic 1-min snapshot + L2Update at t80 removing bid 99.5
+    let mut snapshot_count = 0;
+    let mut saw_bbo_100_2 = false;
+    let mut saw_reconcile_100_2_zero = false;
+    let mut saw_trade = false;
+    let mut saw_stale_100_6 = false;
+
+    for packet in &packets {
+        for update in packet.updates() {
+            match &update.payload {
+                MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snap)) => {
+                    snapshot_count += 1;
+                    if snapshot_count == 1 {
+                        assert_eq!(snap.bids[0].price, 100.0);
+                        assert_eq!(snap.bids[0].quantity(), 7.0);
+                        assert_eq!(snap.asks[0].price, 100.5);
+                        assert_eq!(snap.asks[0].quantity(), 4.0);
+                    }
+                }
+                MarketDataUpdatePayload::Level(LevelUpdate::MultiLevelBookUpdate(multi)) => {
+                    for u in &multi.updates {
+                        if u.side == Side::Buy && u.price == 100.2 && u.qty_after == 1.5 {
+                            saw_bbo_100_2 = true;
+                        }
+                        if u.side == Side::Buy && u.price == 100.2 && u.qty_after == 0.0 {
+                            saw_reconcile_100_2_zero = true;
+                        }
+                        if u.side == Side::Sell && u.price == 100.6 {
+                            saw_stale_100_6 = true;
+                        }
+                    }
+                }
+                MarketDataUpdatePayload::Level(LevelUpdate::BookUpdate(u)) => {
+                    if u.side == Side::Buy && u.price == 100.2 && u.qty_after == 1.5 {
+                        saw_bbo_100_2 = true;
+                    }
+                    if u.side == Side::Buy && u.price == 100.2 && u.qty_after == 0.0 {
+                        saw_reconcile_100_2_zero = true;
+                    }
+                    if u.side == Side::Sell && u.price == 100.6 {
+                        saw_stale_100_6 = true;
+                    }
+                }
+                MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t)) => {
+                    assert_eq!(t.side, Side::Buy);
+                    assert_eq!(t.price, 100.5);
+                    assert_eq!(t.size, 0.5);
+                    saw_trade = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(snapshot_count >= 2, "expected initial + periodic snapshot, got {snapshot_count}");
+    assert!(saw_bbo_100_2, "expected BBO overlay at 100.2");
+    assert!(saw_reconcile_100_2_zero, "expected 100.2 reconciled to 0.0 when L2 caught up");
+    assert!(!saw_stale_100_6, "stale BBO at 100.6 should have been dropped");
+    assert!(saw_trade, "expected trade print");
+}
+
+#[tokio::test]
+async fn okx_swap_applies_contract_multiplier_on_replay() {
+    let tmp = TempDir::new("okx");
+    let datasets_root = tmp.0.join("datasets");
+    let market_data_root = tmp.0.join("market_data");
+
+    let day_start_us: i64 = 1_796_083_200_000_000;
+    let write_start_ns = day_start_us * 1_000;
+    let write_end_ns = (day_start_us + 20_000_000) * 1_000;
+
+    // OKX.BTCUSDTP has quantity_multiplier = 0.01 in instrument-metadata.json.
+    // 100 contracts in Tardis CSV -> 1.0 BTC on replay.
+    let l2_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n\
+         okex-swap,BTC-USDT-SWAP,{t0},{t0},true,bid,60000.0,100.0\n\
+         okex-swap,BTC-USDT-SWAP,{t0},{t0},true,ask,60001.0,250.0\n",
+        t0 = day_start_us + 1_000_000,
+    );
+    let trades_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,id,side,price,amount\n\
+         okex-swap,BTC-USDT-SWAP,{t2},{t2},99,sell,60000.0,50.0\n",
+        t2 = day_start_us + 2_000_000,
+    );
+
+    write_gz(
+        &datasets_root.join("okex-swap/incremental_book_L2/2026/12/01/BTC-USDT-SWAP.csv.gz"),
+        &l2_csv,
+    );
+    write_gz(
+        &datasets_root.join("okex-swap/trades/2026/12/01/BTC-USDT-SWAP.csv.gz"),
+        &trades_csv,
+    );
+
+    let def = MarketDefinition {
+        schema_version: DEFINITION_SCHEMA_VERSION,
+        instrument: "OKX.BTCUSDTP".to_owned(),
+        tardis_exchange: TardisExchange::OkexSwap,
+        tardis_symbol: "BTC-USDT-SWAP".to_owned(),
+        kind: MarketKind::Perp,
+        base: Some("BTC".to_owned()),
+        quote: Some("USDT".to_owned()),
+    };
+    let config = BackfillConfig::for_definition(
+        market_data_root.join("tardis"),
+        format!("file://{}", datasets_root.display()),
+        write_start_ns,
+        write_end_ns,
+        Some(Duration::from_secs(900)),
+        def,
+        true,
+        false,
+    )
+    .unwrap();
+    run_backfill(config).await.unwrap();
+
+    let reader = HistoricalMarketDataReader::new(Some(market_data_root)).unwrap();
+    let instrument = InstrumentId::new("OKX.BTCUSDTP");
+    let packets = reader
+        .load_packets(&instrument, write_start_ns as u64, write_end_ns as u64)
+        .unwrap();
+
+    let mut checked_snap = false;
+    let mut checked_trade = false;
+    for packet in &packets {
+        for update in packet.updates() {
+            match &update.payload {
+                MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snap)) => {
+                    assert!((snap.bids[0].quantity() - 1.0).abs() < 1e-9);
+                    assert!((snap.asks[0].quantity() - 2.5).abs() < 1e-9);
+                    checked_snap = true;
+                }
+                MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t)) => {
+                    assert!((t.size - 0.5).abs() < 1e-9);
+                    checked_trade = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(checked_snap && checked_trade);
+}
+
+#[tokio::test]
+async fn gate_and_kucoin_futures_apply_contract_multipliers_and_upbit_replays() {
+    let cases = [
+        (
+            "gate",
+            TardisExchange::GateIoFutures,
+            "BTC_USDT",
+            "GATE.BTCUSDTP",
+            MarketKind::Perp,
+            // GATE.BTCUSDTP has quantity_multiplier = 0.0001 -> 10_000 contracts = 1.0 BTC.
+            10_000.0_f64,
+            1.0_f64,
+        ),
+        (
+            "kucoin",
+            TardisExchange::KucoinFutures,
+            "XBTUSDTM",
+            "KUCOIN.BTCUSDTP",
+            MarketKind::Perp,
+            // KUCOIN.BTCUSDTP has quantity_multiplier = 0.001 -> 1_000 contracts = 1.0 BTC.
+            1_000.0_f64,
+            1.0_f64,
+        ),
+        (
+            "upbit",
+            TardisExchange::Upbit,
+            "KRW-BTC",
+            "UPBIT.BTCKRW",
+            MarketKind::Spot,
+            // Spot venue: no multiplier, quantity passes through 1:1.
+            0.25_f64,
+            0.25_f64,
+        ),
+    ];
+
+    for (tag, exchange, tardis_symbol, instrument_str, kind, raw_qty, expected_qty) in cases {
+        let tmp = TempDir::new(tag);
+        let datasets_root = tmp.0.join("datasets");
+        let market_data_root = tmp.0.join("market_data");
+
+        let day_start_us: i64 = 1_796_083_200_000_000;
+        let write_start_ns = day_start_us * 1_000;
+        let write_end_ns = (day_start_us + 20_000_000) * 1_000;
+        let ex_str = exchange.as_str();
+
+        let l2_csv = format!(
+            "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n\
+             {ex_str},{tardis_symbol},{t0},{t0},true,bid,60000.0,{raw_qty}\n\
+             {ex_str},{tardis_symbol},{t0},{t0},true,ask,60001.0,{raw_qty}\n",
+            t0 = day_start_us + 1_000_000,
+        );
+        let trades_csv = format!(
+            "exchange,symbol,timestamp,local_timestamp,id,side,price,amount\n\
+             {ex_str},{tardis_symbol},{t2},{t2},1,buy,60001.0,{raw_qty}\n",
+            t2 = day_start_us + 2_000_000,
+        );
+
+        write_gz(
+            &datasets_root.join(format!(
+                "{ex_str}/incremental_book_L2/2026/12/01/{tardis_symbol}.csv.gz"
+            )),
+            &l2_csv,
+        );
+        write_gz(
+            &datasets_root.join(format!(
+                "{ex_str}/trades/2026/12/01/{tardis_symbol}.csv.gz"
+            )),
+            &trades_csv,
+        );
+
+        let def = MarketDefinition {
+            schema_version: DEFINITION_SCHEMA_VERSION,
+            instrument: instrument_str.to_owned(),
+            tardis_exchange: exchange,
+            tardis_symbol: tardis_symbol.to_owned(),
+            kind,
+            base: None,
+            quote: None,
+        };
+        let config = BackfillConfig::for_definition(
+            market_data_root.join("tardis"),
+            format!("file://{}", datasets_root.display()),
+            write_start_ns,
+            write_end_ns,
+            Some(Duration::from_secs(900)),
+            def,
+            true,
+            false,
+        )
+        .unwrap();
+        run_backfill(config).await.unwrap();
+
+        let reader = HistoricalMarketDataReader::new(Some(market_data_root)).unwrap();
+        let instrument = InstrumentId::new(instrument_str);
+        let packets = reader
+            .load_packets(&instrument, write_start_ns as u64, write_end_ns as u64)
+            .unwrap();
+
+        let mut checked_snap = false;
+        let mut checked_trade = false;
+        for packet in &packets {
+            for update in packet.updates() {
+                match &update.payload {
+                    MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snap)) => {
+                        assert!(
+                            (snap.bids[0].quantity() - expected_qty).abs() < 1e-9,
+                            "{instrument_str}: expected bid qty {expected_qty}, got {}",
+                            snap.bids[0].quantity()
+                        );
+                        checked_snap = true;
+                    }
+                    MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t)) => {
+                        assert!(
+                            (t.size - expected_qty).abs() < 1e-9,
+                            "{instrument_str}: expected trade size {expected_qty}, got {}",
+                            t.size
+                        );
+                        checked_trade = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(checked_snap && checked_trade, "{instrument_str}: missing snap or trade");
+    }
+}
+

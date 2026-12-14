@@ -35,6 +35,7 @@ mod receive_time;
 pub(crate) mod recorded_markets;
 pub(crate) mod segments;
 mod size_rules;
+mod tardis;
 mod travix;
 mod upbit;
 
@@ -89,6 +90,7 @@ use polymarket::PolymarketHistoricalSource;
 use pyth::PythHistoricalSource;
 use qfex::QfexHistoricalSource;
 use receive_time::ReceiveClock;
+use tardis::TardisHistoricalSource;
 use travix::TravixHistoricalSource;
 use upbit::UpbitHistoricalSource;
 #[cfg(feature = "profiling")]
@@ -504,8 +506,22 @@ impl HistoricalMarketDataReader {
                 )
             };
         }
-        let packets = match exchange {
-            "KURU1" => load!(KuruHistoricalSource),
+        let packets = if let Some(partition_root) =
+            tardis::find_tardis_market_dir(&self.market_data_root, instrument)?
+        {
+            TardisHistoricalSource.load_packets(
+                &partition_root,
+                instrument,
+                start_ns,
+                end_ns,
+                require_end_coverage,
+                continuation.as_deref_mut(),
+                #[cfg(feature = "profiling")]
+                profile.as_deref_mut(),
+            )
+        } else {
+            match exchange {
+                "KURU1" => load!(KuruHistoricalSource),
             "EXTENDED" => load!(ExtendedHistoricalSource),
             "ATLAS" => load!(AtlasHistoricalSource),
             "LIGHTER" => load!(LighterHistoricalSource),
@@ -731,6 +747,7 @@ impl HistoricalMarketDataReader {
                 )
             }
             other => bail!("unsupported historical market data exchange {other}"),
+            }
         }?;
         // Archives hold decoded venue quantities; convert once per instrument load.
         // Read only from the catalog, as live consumers do: a segment's

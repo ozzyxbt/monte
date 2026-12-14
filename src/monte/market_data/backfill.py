@@ -125,6 +125,18 @@ EXCHANGES: dict[str, ExchangeBackfillDefinition] = {
         package=BACKFILL_PACKAGE,
         archive_root_env="PYTH_PRO_ARCHIVE_ROOT",
     ),
+    # Tardis.dev historical CSV datasets (`incremental_book_L2`, `trades`,
+    # `book_ticker`) for Binance, Bybit, OKX, and Hyperliquid (spot + perps),
+    # archived under colo `trds` with canonical monte instrument IDs.
+    "tardis": ExchangeBackfillDefinition(
+        exchange="tardis",
+        binary="tardis_backfill",
+        data_subdir="tardis",
+        extra_env={},
+        block_based=False,
+        writer_finalizes_segments=True,
+        package=BACKFILL_PACKAGE,
+    ),
     "kuru": ExchangeBackfillDefinition(
         exchange="kuru",
         binary="kuru_recorder",
