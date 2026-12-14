@@ -556,6 +556,7 @@ impl HistoricalMarketDataReader {
                 start_ns,
                 end_ns,
                 shift_ns,
+                self.target_colo.as_deref(),
             )?;
             let mut combined = Vec::new();
             let mut local_active: Option<ReplaySourceKind> = None;
@@ -642,10 +643,22 @@ impl HistoricalMarketDataReader {
                 #[cfg(feature = "profiling")]
                 profile.as_deref_mut(),
             )?;
+            let primary_colo = self.target_colo.clone();
+            let capture_colo = if primary_colo.as_deref() == Some("trds") {
+                instrument
+                    .as_str()
+                    .split_once('.')
+                    .and_then(|(venue, _)| fallback::get_tardis_colo_for_exchange(venue))
+                    .map(str::to_owned)
+            } else {
+                primary_colo.clone()
+            };
             self.record_provenance(
                 instrument,
                 ReplaySourceSpan {
                     source: ReplaySourceKind::Primary,
+                    colo: primary_colo,
+                    capture_colo,
                     start_ns,
                     end_ns,
                     shift_ns: 0,

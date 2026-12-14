@@ -280,16 +280,16 @@ class HistoricalResearchClient:
                 runner=fetch_runner,
             )
 
+        resolved_out = Path(payload["output_path"])
         env: dict[str, str | Path] = {
             "MARKET_DATA_ROOT": self.config.market_data_root,
             "MARKET_DATA_COLO": self.config.colo,
+            "MARKET_DATA_PROVENANCE_PATH": resolved_out.with_suffix(
+                f"{resolved_out.suffix}.source_manifest.json"
+            ),
         }
         if self.config.fallback_market_data_root is not None:
             env["MARKET_DATA_FALLBACK_ROOT"] = self.config.fallback_market_data_root
-            resolved_out = Path(payload["output_path"])
-            env["MARKET_DATA_PROVENANCE_PATH"] = resolved_out.with_suffix(
-                f"{resolved_out.suffix}.source_manifest.json"
-            )
 
         return SignalSampling.run_json(
             json.dumps(payload, separators=(",", ":")),

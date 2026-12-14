@@ -330,8 +330,13 @@ class StrategySimulationBatch:
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(self.to_json(), encoding="utf-8")
 
+        merged_env = dict(env or {})
+        merged_env.setdefault(
+            "MARKET_DATA_PROVENANCE_PATH",
+            str(config_path.parent / "source_manifest.json"),
+        )
         completed = run_strategy_simulation_binary(
-            config_path, repo_root, cargo=cargo, env=env
+            config_path, repo_root, cargo=cargo, env=merged_env
         )
         if completed.returncode != 0:
             raise RuntimeError(
@@ -450,8 +455,13 @@ class StrategySimulation:
         )
         config_path.write_text(self.to_json(), encoding="utf-8")
 
+        merged_env = dict(env or {})
+        merged_env.setdefault(
+            "MARKET_DATA_PROVENANCE_PATH",
+            str(config_path.parent / "source_manifest.json"),
+        )
         completed = run_strategy_simulation_binary(
-            config_path, repo_root, cargo=cargo, env=env
+            config_path, repo_root, cargo=cargo, env=merged_env
         )
         if completed.returncode != 0:
             raise RuntimeError(

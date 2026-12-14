@@ -60,6 +60,14 @@ pub enum ReplaySourceKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReplaySourceSpan {
     pub source: ReplaySourceKind,
+    /// Archive colo that served this span (e.g. `"tok"` for primary, `"trds"`
+    /// for Tardis fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colo: Option<String>,
+    /// Physical colo where the data was originally captured (e.g. `"nova"` for
+    /// Tardis Coinbase, `"lon"` for Tardis Kraken, or the primary colo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_colo: Option<String>,
     pub start_ns: Timestamp,
     pub end_ns: Timestamp,
     /// Receive-timestamp shift applied to simulate `target_colo` capture time
@@ -179,13 +187,16 @@ pub fn shift_packet_timestamps(packet: MarketDataPacket, shift_ns: i64) -> Marke
     MarketDataPacket::new(updates)
 }
 
-/// Coalesce contiguous spans from the same source and shift in a provenance log.
+/// Coalesce contiguous spans from the same source, colos, and shift in a
+/// provenance log.
 pub fn record_span(spans: &mut Vec<ReplaySourceSpan>, next: ReplaySourceSpan) {
     if next.start_ns >= next.end_ns {
         return;
     }
     if let Some(last) = spans.last_mut()
         && last.source == next.source
+        && last.colo == next.colo
+        && last.capture_colo == next.capture_colo
         && last.shift_ns == next.shift_ns
         && next.start_ns <= last.end_ns
     {
@@ -267,6 +278,7 @@ pub(crate) fn find_primary_market_dir(
 /// or missing instrument archive) are assigned to `TardisFallback` with
 /// `shift_ns` and verified against `fallback_root` at Tardis capture time
 /// `[gap_start - shift_ns, gap_end - shift_ns)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_replay_spans(
     primary_root: &Path,
     fallback_root: &Path,
@@ -274,9 +286,16 @@ pub(crate) fn plan_replay_spans(
     start_ns: Timestamp,
     end_ns: Timestamp,
     shift_ns: i64,
+    primary_colo: Option<&str>,
 ) -> Result<(Vec<ReplaySourceSpan>, Option<PathBuf>)> {
     let start_i64 = i64::try_from(start_ns).context("start_ts exceeds i64")?;
     let end_i64 = i64::try_from(end_ns).context("end_ts exceeds i64")?;
+    let tardis_capture_colo = instrument
+        .as_str()
+        .split_once('.')
+        .and_then(|(venue, _)| get_tardis_colo_for_exchange(venue))
+        .map(str::to_owned);
+    let primary_colo_owned = primary_colo.map(str::to_owned);
 
     let mut primary_intervals: Vec<(i64, i64)> = Vec::new();
     if let Some(primary_dir) = find_primary_market_dir(primary_root, instrument)? {
@@ -304,6 +323,8 @@ pub(crate) fn plan_replay_spans(
         return Ok((
             vec![ReplaySourceSpan {
                 source: ReplaySourceKind::TardisFallback,
+                colo: Some("trds".to_owned()),
+                capture_colo: tardis_capture_colo,
                 start_ns,
                 end_ns,
                 shift_ns,
@@ -355,6 +376,8 @@ pub(crate) fn plan_replay_spans(
             cached_tardis_dir = Some(dir);
             spans.push(ReplaySourceSpan {
                 source: ReplaySourceKind::TardisFallback,
+                colo: Some("trds".to_owned()),
+                capture_colo: tardis_capture_colo.clone(),
                 start_ns: cursor as Timestamp,
                 end_ns: p_start as Timestamp,
                 shift_ns,
@@ -362,6 +385,8 @@ pub(crate) fn plan_replay_spans(
         }
         spans.push(ReplaySourceSpan {
             source: ReplaySourceKind::Primary,
+            colo: primary_colo_owned.clone(),
+            capture_colo: primary_colo_owned.clone(),
             start_ns: p_start as Timestamp,
             end_ns: p_end as Timestamp,
             shift_ns: 0,
@@ -380,6 +405,8 @@ pub(crate) fn plan_replay_spans(
         cached_tardis_dir = Some(dir);
         spans.push(ReplaySourceSpan {
             source: ReplaySourceKind::TardisFallback,
+            colo: Some("trds".to_owned()),
+            capture_colo: tardis_capture_colo,
             start_ns: cursor as Timestamp,
             end_ns: end_i64 as Timestamp,
             shift_ns,

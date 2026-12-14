@@ -522,6 +522,8 @@ async fn tier_b_fallback_splices_missing_segments_and_tracks_provenance() {
         prov.get(&instrument),
         Some(&vec![ReplaySourceSpan {
             source: ReplaySourceKind::TardisFallback,
+            colo: Some("trds".to_owned()),
+            capture_colo: Some("tok".to_owned()),
             start_ns: write_start_ns as u64,
             end_ns: write_end_ns as u64,
             shift_ns: 0,
@@ -664,6 +666,8 @@ async fn cross_colo_tardis_fallback_shifts_coinbase_receive_timestamps_for_tok()
         run.provenance().get(&instrument),
         Some(&vec![ReplaySourceSpan {
             source: ReplaySourceKind::TardisFallback,
+            colo: Some("trds".to_owned()),
+            capture_colo: Some("nova".to_owned()),
             start_ns: (write_start_ns + expected_shift_ns) as u64,
             end_ns: (write_end_ns + expected_shift_ns) as u64,
             shift_ns: expected_shift_ns,
