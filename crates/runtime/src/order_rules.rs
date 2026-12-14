@@ -35,12 +35,12 @@ pub fn perpl_order_rules(params: &PerplMarketParams) -> OrderSizeRules {
 
 /// Hyperliquid: whole lots of `10^-sz_decimals`. Main-dex perps enforce a
 /// 10 USDC minimum notional; HIP-4 outcomes size in whole shares (`sz_decimals = 0`)
-/// with no confirmed minimum notional, matching `recorded_size_rules` in simulation.
+/// with a 1 USDC minimum notional, matching `min_order_notional` in simulation.
 pub fn hyperliquid_order_rules(sz_decimals: u32, is_outcome: bool) -> OrderSizeRules {
     OrderSizeRules {
         size_units: Some(10f64.powi(sz_decimals as i32)),
         min_notional: if is_outcome {
-            0.0
+            monte_venues::hyperliquid::OUTCOME_MIN_ORDER_NOTIONAL
         } else {
             monte_venues::hyperliquid::MIN_ORDER_NOTIONAL
         },
@@ -323,8 +323,9 @@ mod tests {
 
         let outcome = hyperliquid_order_rules(0, true);
         assert_eq!(outcome.size_units, Some(1.0));
-        assert_eq!(outcome.min_notional, 0.0);
-        assert!(outcome.meets_minimum(1.0, 0.5));
+        assert_eq!(outcome.min_notional, 1.0);
+        assert!(!outcome.meets_minimum(1.0, 0.5));
+        assert!(outcome.meets_minimum(2.0, 0.5));
     }
 
     #[test]

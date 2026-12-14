@@ -41,7 +41,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **IOC** | Unmatched IOC expires (Hyperliquid calls it a rejection, not counted toward submit-rejects) |
 | **Modify (`batchModify`)** | Names old order by cloid and gives new order its own cloid (new `oid`). Supports [pipelined modifies](../../concepts/order-management.md#pipelined-modifies) (`ModifyPipelining::Unordered`). Out-of-order modify rolls back (`Cannot modify canceled or filled order`) without overwriting newer price. Crossing post-only child cancels old order and rejects new (`Error placing new order during modify`). Modify of gone order places nothing |
 | **Price grid** | Perps: at most `6 - szDecimals` decimals and ≤ 5 significant figures unless whole (e.g. BTC `szDecimals=5` quotes whole dollars). HIP-4 outcomes: strictly in `(0, 1)`, at most 5 decimals and ≤ 5 significant figures; never rounded |
-| **Size & notional limits** | Perps: min notional **10 USDC**, lots of `10^-szDecimals`. HIP-4 outcomes: whole shares (`szDecimals=0`), `asset = 100_000_000 + encoding`. Off-grid or under-min fails fast (local check; 3 in a row stop strategy; simulation uses same rules) |
+| **Size & notional limits** | Perps: min notional **10 USDC**, lots of `10^-szDecimals`. HIP-4 outcomes: min notional **1 USDC**, whole shares (`szDecimals=0`), `asset = 100_000_000 + encoding`. Off-grid or under-min fails fast (local check; 3 in a row stop strategy; simulation uses same rules) |
 | **Rate limits** | No local pacing; budget/congestion rejections (text-matched via `is_rate_limited`) map to `rate_limited` → strategy [rate-limit backoff](../../architecture/prod-strategy-architecture.md#rate-limits) |
 
 ## Fills and Fees

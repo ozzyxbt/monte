@@ -2453,6 +2453,173 @@ fn hyperliquid_testnet_takes_our_modifies() {
     wait_for(&mut venue, |events| has(events, "canceled", last));
 }
 
+/// Live HIP-4 outcome smoke test: places a far-from-mid GTC post-only Buy,
+/// replaces it via `batchModify`, cancels it, and (optionally, when
+/// `HYPERLIQUID_LIVE_FILL_BUY_PX` and `HYPERLIQUID_LIVE_FILL_SELL_PX` are set)
+/// crosses 1 share and sells it back via IOC to verify fills and
+/// `spotClearinghouseState` balance updates.
+///
+/// Env vars:
+/// - `HYPERLIQUID_LIVE_KEY`: funded account private key (required)
+/// - `HYPERLIQUID_LIVE_COIN`: e.g. `#719740` (required)
+/// - `HYPERLIQUID_LIVE_INSTRUMENT`: e.g. `HYPERLIQUID.OUTCOME.71974_YES` (required)
+/// - `HYPERLIQUID_LIVE_MAINNET`: `"true"` for mainnet, otherwise testnet
+/// - `HYPERLIQUID_LIVE_ACCOUNT`: optional master account address if using API wallet
+/// - `HYPERLIQUID_LIVE_FILL_BUY_PX` / `HYPERLIQUID_LIVE_FILL_SELL_PX`: optional IOC round-trip prices
+#[test]
+#[ignore = "trades HIP-4 outcomes on live Hyperliquid"]
+fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
+    let key = std::env::var("HYPERLIQUID_LIVE_KEY").expect("HYPERLIQUID_LIVE_KEY");
+    let coin = std::env::var("HYPERLIQUID_LIVE_COIN").expect("HYPERLIQUID_LIVE_COIN");
+    let inst = InstrumentId::from(
+        std::env::var("HYPERLIQUID_LIVE_INSTRUMENT").expect("HYPERLIQUID_LIVE_INSTRUMENT"),
+    );
+    let mainnet = std::env::var("HYPERLIQUID_LIVE_MAINNET")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    let (api_url, ws_url) = if mainnet {
+        (
+            "https://api.hyperliquid.xyz",
+            "wss://api.hyperliquid.xyz/ws",
+        )
+    } else {
+        (
+            "https://api.hyperliquid-testnet.xyz",
+            "wss://api.hyperliquid-testnet.xyz/ws",
+        )
+    };
+    let account = std::env::var("HYPERLIQUID_LIVE_ACCOUNT").ok();
+    let signer = HyperliquidSigner::new(&key, mainnet).unwrap();
+    let balance_addr = account.clone().unwrap_or_else(|| signer.address_hex());
+    let balance_reader = crate::wallet_balances::BalanceReader::new(
+        crate::wallet_balances::BalanceSource::Hyperliquid {
+            info_url: format!("{api_url}/info"),
+            coin: coin.clone(),
+        },
+        balance_addr,
+        None,
+    )
+    .unwrap();
+    let balances_before = balance_reader.read().unwrap();
+    println!("HIP-4 wallet balances before: {balances_before:?}");
+
+    let config = HyperliquidLiveConfig {
+        instrument: inst.clone(),
+        coin: coin.clone(),
+        tick_size: 0.001,
+        api_url: api_url.to_owned(),
+        websocket_url: ws_url.to_owned(),
+        mainnet,
+        private_key_hex: key,
+        account,
+        leverage: None,
+    };
+    let mut venue = spawn_live_venue_with(config, signer, RecoveryLimits::default()).unwrap();
+
+    let mk_submit = |id: &str, side: Side, price: f64, qty: f64, tif: TimeInForce, post_only: bool| {
+        let mut req = submit(id, side, price, qty);
+        req.instrument = inst.clone();
+        req.time_in_force = tif;
+        req.post_only = post_only;
+        req
+    };
+    let mk_cancel = |id: &str, side: Side| {
+        let mut req = cancel(id, side);
+        req.instrument = inst.clone();
+        req
+    };
+    let has = |events: &[OrderEvent], kind: &str, id: &str| {
+        events.iter().any(|event| {
+            let name = match event {
+                OrderEvent::Accepted { .. } => "accepted",
+                OrderEvent::CancelAccepted { .. } => "canceled",
+                OrderEvent::Filled { .. } => "filled",
+                OrderEvent::Expired { .. } => "expired",
+                OrderEvent::Rejected { .. } => "rejected",
+                _ => "other",
+            };
+            name == kind && event.internal_order_id().as_str() == id
+        })
+    };
+
+    // 1. Place far-from-mid GTC post-only Buy (100 shares @ 0.011 = $1.10, above $1 min value).
+    venue
+        .submit(mk_submit("h1", Side::Buy, 0.011, 100.0, TimeInForce::Gtc, true))
+        .unwrap();
+    let ev1 = wait_for(&mut venue, |events| !events.is_empty());
+    println!("h1 events: {ev1:?}");
+    assert!(has(&ev1, "accepted", "h1"), "expected h1 accepted: {ev1:?}");
+
+    // 2. Replace (batchModify) h1 -> h2 @ 0.012.
+    venue
+        .replace(ReplaceOrderRequest {
+            cancel: mk_cancel("h1", Side::Buy),
+            submit: mk_submit("h2", Side::Buy, 0.012, 100.0, TimeInForce::Gtc, true),
+        })
+        .unwrap();
+    let ev2 = wait_for(&mut venue, |events| {
+        has(events, "accepted", "h2") && has(events, "canceled", "h1")
+    });
+    println!("h1->h2 modify events: {ev2:?}");
+
+    // 3. Cancel h2.
+    venue.cancel(mk_cancel("h2", Side::Buy)).unwrap();
+    let ev3 = wait_for(&mut venue, |events| has(events, "canceled", "h2"));
+    println!("h2 cancel events: {ev3:?}");
+
+    // 4. Optional IOC Buy + Sell round-trip.
+    if let (Ok(buy_px), Ok(sell_px)) = (
+        std::env::var("HYPERLIQUID_LIVE_FILL_BUY_PX"),
+        std::env::var("HYPERLIQUID_LIVE_FILL_SELL_PX"),
+    ) {
+        let buy_px: f64 = buy_px.parse().expect("HYPERLIQUID_LIVE_FILL_BUY_PX");
+        let sell_px: f64 = sell_px.parse().expect("HYPERLIQUID_LIVE_FILL_SELL_PX");
+        let fill_qty: f64 = std::env::var("HYPERLIQUID_LIVE_FILL_QTY")
+            .ok()
+            .map(|s| s.parse().expect("HYPERLIQUID_LIVE_FILL_QTY"))
+            .unwrap_or(1.0);
+        venue
+            .submit(mk_submit(
+                "hb",
+                Side::Buy,
+                buy_px,
+                fill_qty,
+                TimeInForce::Ioc,
+                false,
+            ))
+            .unwrap();
+        let ev_buy = wait_for(&mut venue, |events| {
+            has(events, "filled", "hb") || has(events, "expired", "hb") || has(events, "rejected", "hb")
+        });
+        println!("hb IOC buy events: {ev_buy:?}");
+        assert!(has(&ev_buy, "filled", "hb"), "expected hb fill: {ev_buy:?}");
+
+        let balances_mid = balance_reader.read().unwrap();
+        println!("HIP-4 wallet balances after buy: {balances_mid:?}");
+
+        venue
+            .submit(mk_submit(
+                "hs",
+                Side::Sell,
+                sell_px,
+                fill_qty,
+                TimeInForce::Ioc,
+                false,
+            ))
+            .unwrap();
+        let ev_sell = wait_for(&mut venue, |events| {
+            has(events, "filled", "hs") || has(events, "expired", "hs") || has(events, "rejected", "hs")
+        });
+        println!("hs IOC sell events: {ev_sell:?}");
+        assert!(has(&ev_sell, "filled", "hs"), "expected hs fill: {ev_sell:?}");
+
+        let balances_after = balance_reader.read().unwrap();
+        println!("HIP-4 wallet balances after sell: {balances_after:?}");
+    }
+
+    assert!(venue.check_health().is_ok());
+}
+
 /// The live testnet recovers our signer's address from our signature: an
 /// order signed by a fresh key that holds no account comes back naming the
 /// address the exchange recovered, which must be the key's. A wrong hash or
