@@ -30,10 +30,15 @@ from monte.market_data.colo import (
     colo_root,
     require_colo,
 )
+from monte.market_data.fallback import (
+    prefetch_tardis_gaps,
+    validate_fallback_colos,
+)
 from monte.market_data.sync import (
     FetchPlan,
     ObjectStore,
 )
+from monte.signal_sampling.historical_dispatch import parse_timestamp_ns
 from monte.strategy import (
     SIMULATION_CSVS,
     SimulationBatchResult,
@@ -86,9 +91,27 @@ class HistoricalResearchConfig:
     remote: str | None = None
     signal_sampling_binary_path: str | Path | Sequence[str | Path] | None = None
     rclone_bin: str = "rclone"
+    fallback_colos: tuple[str, ...] = ()
+    fallback_market_data_root: str | Path | None = None
+    fallback_catalog_root: str | Path | None = None
 
     def __post_init__(self) -> None:
         _resolve_colo_roots(self)
+        validated = validate_fallback_colos(self.colo, self.fallback_colos)
+        object.__setattr__(self, "fallback_colos", validated)
+        if "trds" in validated:
+            if self.fallback_market_data_root is None:
+                object.__setattr__(
+                    self,
+                    "fallback_market_data_root",
+                    colo_root(DEFAULT_MARKET_DATA_BASE, "trds"),
+                )
+            if self.fallback_catalog_root is None:
+                object.__setattr__(
+                    self,
+                    "fallback_catalog_root",
+                    colo_root(DEFAULT_CATALOG_BASE, "trds"),
+                )
 
     @classmethod
     def from_file(cls, path: str | Path) -> "HistoricalResearchConfig":
@@ -111,15 +134,26 @@ class HistoricalResearchConfig:
             if key in data:
                 raise ValueError(f"{key} is derived from colo; remove it")
         colo = require_colo(data.get("colo"))
+        raw_fallbacks = data.get("fallback_colos")
+        if raw_fallbacks is not None and not isinstance(raw_fallbacks, list):
+            raise ValueError("fallback_colos must be a list of colo names")
+        fallback_colos = validate_fallback_colos(colo, raw_fallbacks)
+        md_base = _required_path(data, "market_data_root", base_dir=base_dir)
+        cat_base = _required_path(data, "catalog_root", base_dir=base_dir)
         return cls(
             colo=colo,
-            market_data_root=colo_root(
-                _required_path(data, "market_data_root", base_dir=base_dir), colo
-            ),
-            catalog_root=colo_root(_required_path(data, "catalog_root", base_dir=base_dir), colo),
+            market_data_root=colo_root(md_base, colo),
+            catalog_root=colo_root(cat_base, colo),
             remote=_optional_str(data.get("remote")),
             signal_sampling_binary_path=_optional_command(data.get("signal_sampling_binary_path")),
             rclone_bin=str(data.get("rclone_bin", "rclone")),
+            fallback_colos=fallback_colos,
+            fallback_market_data_root=(
+                colo_root(md_base, "trds") if "trds" in fallback_colos else None
+            ),
+            fallback_catalog_root=(
+                colo_root(cat_base, "trds") if "trds" in fallback_colos else None
+            ),
         )
 
     @property
@@ -127,6 +161,12 @@ class HistoricalResearchConfig:
         if self.remote is None:
             raise ValueError("remote is required for object-store fetches")
         return ObjectStore.for_colo(self.remote, self.colo)
+
+    @property
+    def tardis_fallback_object_store(self) -> ObjectStore | None:
+        if "trds" not in self.fallback_colos or self.remote is None:
+            return None
+        return ObjectStore.for_colo(self.remote, "trds")
 
 
 class HistoricalResearchClient:
@@ -160,7 +200,7 @@ class HistoricalResearchClient:
     ) -> list[FetchPlan]:
         """Fetch the day partitions `start` to `end` touch. With a segment
         window, fetch only the segments that overlap it, not whole days."""
-        return prefetch_market_data(
+        plans = prefetch_market_data(
             instruments=instruments,
             start=start,
             end=end,
@@ -175,6 +215,36 @@ class HistoricalResearchClient:
             segment_window_start=segment_window_start,
             segment_window_end=segment_window_end,
         )
+        fallback_store = self.config.tardis_fallback_object_store
+        if (
+            fallback_store is not None
+            and self.config.fallback_market_data_root is not None
+            and self.config.fallback_catalog_root is not None
+        ):
+            win_start_ns = parse_timestamp_ns(
+                segment_window_start if segment_window_start is not None else start
+            )
+            win_end_ns = parse_timestamp_ns(
+                segment_window_end if segment_window_end is not None else end
+            )
+            fb_plans, missing_messages = prefetch_tardis_gaps(
+                instruments=instruments,
+                start_ns=win_start_ns,
+                end_ns=win_end_ns,
+                primary_catalog_root=self.config.catalog_root,
+                fallback_market_data_root=self.config.fallback_market_data_root,
+                fallback_catalog_root=self.config.fallback_catalog_root,
+                fallback_store=fallback_store,
+                channel=channel,
+                execute=execute,
+                refresh_manifest=refresh_manifest,
+                rclone_bin=self.config.rclone_bin,
+                runner=runner,
+            )
+            plans.extend(fb_plans)
+            if missing_messages:
+                raise FileNotFoundError("\n\n".join(missing_messages))
+        return plans
 
     def sample_signals(
         self,
@@ -212,6 +282,12 @@ class HistoricalResearchClient:
         env: dict[str, str | Path] = {
             "MARKET_DATA_ROOT": self.config.market_data_root,
         }
+        if self.config.fallback_market_data_root is not None:
+            env["MARKET_DATA_FALLBACK_ROOT"] = self.config.fallback_market_data_root
+            resolved_out = Path(payload["output_path"])
+            env["MARKET_DATA_PROVENANCE_PATH"] = resolved_out.with_suffix(
+                f"{resolved_out.suffix}.source_manifest.json"
+            )
 
         return SignalSampling.run_json(
             json.dumps(payload, separators=(",", ":")),

@@ -152,3 +152,15 @@ PYTHONPATH=src python3 scripts/market_data/backfill.py run \
   --market-data-root /data/market_data/trds \
   --segment-seconds 900
 ```
+
+### Gap-filling `tok` captures with `trds`
+
+To fill missing 15-minute segments (or unrecorded instruments) in Tokyo (`tok`) captures from the `trds` archive at replay time:
+
+- **Python research config:** Set `fallback_colos=["trds"]` on `HistoricalResearchConfig(colo="tok", fallback_colos=("trds",), ...)`.
+  - Only allowed when primary `colo == "tok"`; rejected for other primary colos (such as `fal`).
+  - Applies only to Tokyo-native Tardis venues (including Upbit): `BINANCE`, `BITGET`, `BYBIT`, `GATE`, `HYPERLIQUID`, `LIGHTER`, `OKX`, `UPBIT`. Cross-region venues (such as `COINBASE` and `KRAKEN`) are never substituted from `trds` into `tok`.
+  - `prefetch` fetches `trds` segments only for uncovered gaps in the `tok` catalog. Fallback is **archive-only**: if `trds` is also missing a gap, prefetch and replay fail with the exact `scripts/market_data/backfill.py run --exchange tardis ...` command needed to populate it.
+- **Rust replay binaries:** Pass `MARKET_DATA_FALLBACK_ROOT=/data/market_data/trds` (set automatically by `HistoricalResearchClient.sample_signals`). At each `primary ↔ tardis_fallback` boundary, `HistoricalMarketDataReader` emits an empty `BookSnapshot` unseed marker and re-seeds cleanly from the incoming archive.
+- **Provenance manifest:** Set `MARKET_DATA_PROVENANCE_PATH=/path/to/source_manifest.json` (written automatically next to the output CSV by `HistoricalResearchClient.sample_signals`) to record the exact coalesced `(source, start_ns, end_ns)` spans replayed for every instrument.
+

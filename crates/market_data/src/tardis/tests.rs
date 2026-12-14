@@ -403,3 +403,146 @@ async fn gate_and_kucoin_futures_apply_contract_multipliers_and_upbit_replays() 
     }
 }
 
+#[tokio::test]
+async fn tier_b_fallback_splices_missing_segments_and_tracks_provenance() {
+    use crate::replay::{
+        HistoricalReplayRun, ReplaySourceKind, ReplaySourceSpan, allows_tardis_fallback,
+    };
+
+    // 1. Verify Tokyo-native allow-list (including Upbit, excluding US/EU venues).
+    for ok in [
+        "BINANCE.BTCUSDT",
+        "BITGET.BTCUSDTP",
+        "BYBIT.BTCUSDTP",
+        "GATE.BTCUSDTP",
+        "HYPERLIQUID.BTCUSDCP",
+        "LIGHTER.BTCUSDCP",
+        "OKX.BTCUSDTP",
+        "UPBIT.BTCKRW",
+    ] {
+        assert!(allows_tardis_fallback(&InstrumentId::new(ok)), "{ok} should be allowed");
+    }
+    for blocked in [
+        "COINBASE.BTCUSD",
+        "KRAKEN.BTCUSD",
+        "POLYMARKET.SOME_TOKEN",
+        "CDC.BTCUSDT",
+        "KUCOIN.BTCUSDTP",
+        "KURU2.MONUSDC",
+    ] {
+        assert!(
+            !allows_tardis_fallback(&InstrumentId::new(blocked)),
+            "{blocked} should not be allowed"
+        );
+    }
+
+    // 2. Build a trds archive for OKX.BTCUSDTP covering [t0, t0 + 180s), while
+    //    the primary tok archive has NO segments at all (missing capture).
+    let tmp = TempDir::new("fallback-missing-primary");
+    let datasets_root = tmp.0.join("datasets");
+    let primary_root = tmp.0.join("tok");
+    let fallback_root = tmp.0.join("trds");
+    fs::create_dir_all(&primary_root).unwrap();
+
+    let day_start_us: i64 = 1_796_083_200_000_000;
+    let write_start_ns = day_start_us * 1_000;
+    let write_end_ns = (day_start_us + 180_000_000) * 1_000;
+
+    let l2_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n\
+         okex-swap,BTC-USDT-SWAP,{t0},{t0},true,bid,60000.0,100.0\n\
+         okex-swap,BTC-USDT-SWAP,{t0},{t0},true,ask,60001.0,200.0\n\
+         okex-swap,BTC-USDT-SWAP,{t90},{t90},false,bid,60000.0,150.0\n",
+        t0 = day_start_us + 1_000_000,
+        t90 = day_start_us + 90_000_000,
+    );
+    write_gz(
+        &datasets_root.join("okex-swap/incremental_book_L2/2026/12/01/BTC-USDT-SWAP.csv.gz"),
+        &l2_csv,
+    );
+    let def = MarketDefinition {
+        schema_version: DEFINITION_SCHEMA_VERSION,
+        instrument: "OKX.BTCUSDTP".to_owned(),
+        tardis_exchange: TardisExchange::OkexSwap,
+        tardis_symbol: "BTC-USDT-SWAP".to_owned(),
+        kind: MarketKind::Perp,
+        base: Some("BTC".to_owned()),
+        quote: Some("USDT".to_owned()),
+    };
+    let config = BackfillConfig::for_definition(
+        fallback_root.join("tardis"),
+        format!("file://{}", datasets_root.display()),
+        write_start_ns,
+        write_end_ns,
+        Some(Duration::from_secs(900)),
+        def,
+        false,
+        false,
+    )
+    .unwrap();
+    run_backfill(config).await.unwrap();
+
+    let instrument = InstrumentId::new("OKX.BTCUSDTP");
+    let reader = HistoricalMarketDataReader::new(Some(primary_root.clone()))
+        .unwrap()
+        .with_fallback_market_data_root(Some(fallback_root.clone()));
+    let run = HistoricalReplayRun::new(
+        reader,
+        [instrument.clone()],
+        write_start_ns as u64,
+        write_end_ns as u64,
+    )
+    .unwrap();
+
+    let mut stream = run
+        .load_continuous_packet_stream(60 * 1_000_000_000)
+        .unwrap();
+    let packets: Vec<_> = stream.by_ref().collect();
+    stream.take_error().unwrap();
+    assert!(!packets.is_empty(), "expected packets loaded from trds fallback");
+
+    // Verify contract multiplier (0.01) was applied on fallback packets.
+    let mut saw_scaled_snap = false;
+    for packet in &packets {
+        for update in packet.updates() {
+            if let MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snap)) =
+                &update.payload
+                && !snap.bids.is_empty()
+                && (snap.bids[0].quantity() - 1.0).abs() < 1e-9
+            {
+                saw_scaled_snap = true;
+            }
+        }
+    }
+    assert!(saw_scaled_snap, "expected scaled 1.0 BTC snapshot from OKX trds fallback");
+
+    // Verify provenance coalesced all 3x 60s chunks into a single TardisFallback span.
+    let prov = run.provenance();
+    assert_eq!(
+        prov.get(&instrument),
+        Some(&vec![ReplaySourceSpan {
+            source: ReplaySourceKind::TardisFallback,
+            start_ns: write_start_ns as u64,
+            end_ns: write_end_ns as u64,
+        }])
+    );
+
+    // 3. Verify archive-only missing-data error prints actionable backfill instructions.
+    let missing_reader = HistoricalMarketDataReader::new(Some(primary_root))
+        .unwrap()
+        .with_fallback_market_data_root(Some(fallback_root));
+    let err = missing_reader
+        .load_packets(
+            &InstrumentId::new("BINANCE.BTCUSDT"),
+            write_start_ns as u64,
+            write_end_ns as u64,
+        )
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("scripts/market_data/backfill.py run") && msg.contains("--exchange tardis"),
+        "expected backfill command in error, got: {msg}"
+    );
+}
+
+
