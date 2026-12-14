@@ -539,6 +539,16 @@ class RemoteHistoricalResearchClient:
 
         copy_start = time.perf_counter()
         runner(self._scp_from_argv(remote_output_path, local_output_path))
+        if self.config.fallback_colos:
+            local_manifest = local_output_path.with_suffix(
+                f"{local_output_path.suffix}.source_manifest.json"
+            )
+            runner(
+                self._scp_from_argv(
+                    f"{remote_output_path}.source_manifest.json",
+                    local_manifest,
+                )
+            )
         copy_elapsed = time.perf_counter() - copy_start
         print(
             f"remote sampling copied back to {local_output_path} "
@@ -727,7 +737,11 @@ class RemoteHistoricalResearchClient:
                             _remote_tar_command(
                                 remote_dir,
                                 remote_archive_path,
-                                [*_csv_names(local_output), "summary.json"],
+                                [
+                                    *_csv_names(local_output),
+                                    "summary.json",
+                                    *(["source_manifest.json"] if self.config.fallback_colos else []),
+                                ],
                             ),
                         ],
                     )
@@ -871,6 +885,7 @@ class RemoteHistoricalResearchClient:
                                 [
                                     *remote_case_dirs.values(),
                                     "summary.json",
+                                    *(["source_manifest.json"] if self.config.fallback_colos else []),
                                 ],
                             ),
                         ],
@@ -1378,12 +1393,30 @@ def _extract_remote_simulation_results(archive_path: Path, output: SimulationOut
     with tarfile.open(archive_path, "r:gz") as archive:
         for name in [*_csv_names(output), "summary.json"]:
             _extract_archive_file(archive, name, output.directory / name)
+        _extract_optional_archive_file(
+            archive, "source_manifest.json", output.directory / "source_manifest.json"
+        )
 
 
 def _extract_archive_file(archive: tarfile.TarFile, name: str, destination: Path) -> None:
     source = archive.extractfile(name)
     if source is None:
         raise ValueError(f"remote simulation archive missing {name}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("wb") as target:
+        shutil.copyfileobj(source, target)
+
+
+def _extract_optional_archive_file(
+    archive: tarfile.TarFile, name: str, destination: Path
+) -> None:
+    try:
+        member = archive.getmember(name)
+    except KeyError:
+        return
+    source = archive.extractfile(member)
+    if source is None:
+        return
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open("wb") as target:
         shutil.copyfileobj(source, target)
@@ -1398,6 +1431,9 @@ def _extract_remote_simulation_batch_results(
 ) -> None:
     with tarfile.open(archive_path, "r:gz") as archive:
         _extract_archive_file(archive, "summary.json", summary_path)
+        _extract_optional_archive_file(
+            archive, "source_manifest.json", summary_path.parent / "source_manifest.json"
+        )
         # Each case gets its own summary beside its CSVs, as a local batch
         # writes it. A one-case batch prints that case's summary alone, at
         # its own directory's summary.json.

@@ -68,11 +68,16 @@ impl BackfillApp {
         ));
 
         let days = utc_days_covering(self.config.write_start_ns, self.config.write_end_ns)?;
+        let segment_duration_ns = self
+            .config
+            .segment_duration
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
         let mut state = MarketBackfillState::new(
             market.exchange.as_str().to_owned(),
             market.tardis_symbol.clone(),
             self.config.write_start_ns,
             self.config.write_end_ns,
+            segment_duration_ns,
         );
 
         for day in days {
@@ -263,24 +268,34 @@ struct MarketBackfillState {
     symbol: String,
     write_start_ns: i64,
     write_end_ns: i64,
+    segment_duration_ns: Option<i64>,
     book: LocalBook,
     book_seeded: bool,
     last_book_venue_ts_ns: i64,
+    last_written_ns: Option<i64>,
     emitted_initial_snapshot: bool,
     next_snapshot_ns: i64,
     sequence_number: i64,
 }
 
 impl MarketBackfillState {
-    fn new(exchange: String, symbol: String, write_start_ns: i64, write_end_ns: i64) -> Self {
+    fn new(
+        exchange: String,
+        symbol: String,
+        write_start_ns: i64,
+        write_end_ns: i64,
+        segment_duration_ns: Option<i64>,
+    ) -> Self {
         Self {
             exchange,
             symbol,
             write_start_ns,
             write_end_ns,
+            segment_duration_ns,
             book: LocalBook::default(),
             book_seeded: false,
             last_book_venue_ts_ns: write_start_ns,
+            last_written_ns: None,
             emitted_initial_snapshot: false,
             next_snapshot_ns: write_start_ns.saturating_add(SNAPSHOT_INTERVAL_NS),
             sequence_number: 0,
@@ -345,6 +360,12 @@ impl MarketBackfillState {
         writer: &mut RotatingAvroWriter,
     ) -> Result<()> {
         if batch.is_snapshot {
+            if batch.received_timestamp_ns > self.write_start_ns {
+                self.maybe_emit_seed_or_periodic_snapshot(
+                    batch.received_timestamp_ns - 1,
+                    writer,
+                )?;
+            }
             self.book.reset(&batch.bids, &batch.asks);
             self.book_seeded = true;
             self.last_book_venue_ts_ns = batch.timestamp_ns;
@@ -458,6 +479,24 @@ impl MarketBackfillState {
             self.write_event(&event, writer)?;
             self.next_snapshot_ns = snap_recv_ns.saturating_add(SNAPSHOT_INTERVAL_NS);
         }
+        let last_seg_start = crate::avro_files::live_segment_start_for(
+            self.write_end_ns - 1,
+            self.write_start_ns,
+            self.segment_duration_ns,
+        );
+        if last_seg_start < self.write_end_ns
+            && self.last_written_ns.is_none_or(|ts| ts < last_seg_start)
+        {
+            let (bids, asks) = self.book.image();
+            let event = TardisEvent {
+                timestamp_ns: self.last_book_venue_ts_ns,
+                received_timestamp_ns: last_seg_start,
+                exchange: self.exchange.clone(),
+                symbol: self.symbol.clone(),
+                payload: TardisPayload::Snapshot { bids, asks },
+            };
+            self.write_event(&event, writer)?;
+        }
         Ok(())
     }
 
@@ -466,6 +505,7 @@ impl MarketBackfillState {
             event.received_timestamp_ns,
             event.to_avro(self.sequence_number),
         )?;
+        self.last_written_ns = Some(event.received_timestamp_ns);
         self.sequence_number += 1;
         Ok(())
     }

@@ -63,7 +63,7 @@ Runner = Callable[[list[str]], subprocess.CompletedProcess[str]]
 
 
 def get_tardis_colo_for_exchange(exchange: str) -> str | None:
-    """Return the physical capture colo where Tardis records `exchange`, or `None`.
+    """Return the physical recording colo where Tardis records `exchange`, or `None`.
 
     Accepts either a Tardis exchange ID (e.g. ``"coinbase"``, ``"binance-futures"``)
     or a canonical ``monte`` venue name (e.g. ``"COINBASE"``, ``"BINANCE"``).
@@ -94,9 +94,9 @@ def get_latency_between_ns(colo0: str, colo1: str) -> int | None:
 
 
 def get_tardis_shift_ns(instrument: str, target_colo: str) -> int | None:
-    """Receive-timestamp shift (ns) to simulate `target_colo` capture from `trds`.
+    """Receive-timestamp shift (ns) to simulate `target_colo` recording from `trds`.
 
-    Returns ``None`` if the instrument's venue has no known Tardis capture colo
+    Returns ``None`` if the instrument's venue has no known Tardis recording colo
     or `target_colo` is unknown.
     """
     if "." not in instrument:

@@ -484,7 +484,7 @@ impl HistoricalMarketDataReader {
         self
     }
 
-    /// Configure the target colo whose local capture clock this replay
+    /// Configure the target colo whose local recording clock this replay
     /// simulates (e.g. `"tok"` or `"fal"`). When set alongside a fallback root,
     /// cross-region Tardis archives are shifted by
     /// `get_latency_between_ns(tardis_colo, target_colo)`.

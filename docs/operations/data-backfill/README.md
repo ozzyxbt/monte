@@ -2,13 +2,13 @@
 
 - **A backfill writes the same segments a recorder would,** so replay,
   signal sampling, and simulation read it like live recording.
-- **Live-only venues cannot be backfilled** (Binance, Bitget, Bybit, CDC,
-  Coinbase, Gate, KuCoin, HelloTrade, Hyperliquid, Kraken, Lighter, OKX,
-  Polymarket, Upbit). A stopped recorder
-  there leaves a gap only an independent recording can fill.
-- **On-chain backfills run by block; Databento and Pyth Pro by timestamp.**
-  `backfill.py` covers Databento, Pyth Pro, Kuru, and Perpl; KURU2, Crystal, UNIV3,
-  and UNIV4 run their recorder with `END_BLOCK`.
+- **Live-only venues without a historical backfill source** (such as HelloTrade)
+  cannot be backfilled directly. The 13 Tardis-covered crypto venues (Binance,
+  Bitget, Bybit, CDC, Coinbase, Gate, Hyperliquid, Kraken, KuCoin, Lighter, OKX,
+  Polymarket, Upbit) can be backfilled into colo `trds` via `--exchange tardis`.
+- **On-chain backfills run by block; Databento, Pyth Pro, and Tardis by timestamp.**
+  `backfill.py` covers Databento, Pyth Pro, Tardis, Kuru, and Perpl; KURU2,
+  Crystal, UNIV3, and UNIV4 run their recorder with `END_BLOCK`.
 - **Every run needs `MARKET_DATA_RECORDED_INSTRUMENTS`,** listing markets by
   native ID. There is no "all", and no recorder reads a market config.
 - **Stage, verify, then promote.** Write to an isolated staging root, finalize
@@ -30,13 +30,14 @@ Read [Recording](../../architecture/recording.md) first. Fixtures:
 - [Venue Summary](#venue-summary)
 - [Databento](#databento)
 - [Pyth Pro](#pyth-pro)
+- [Tardis](#tardis)
 - [References](#references)
 
 ## Entry Points
 
 | Task | Entry point |
 | --- | --- |
-| Backfill Databento, Pyth Pro, Kuru, or Perpl | `scripts/market_data/backfill.py` |
+| Backfill Databento, Pyth Pro, Tardis, Kuru, or Perpl | `scripts/market_data/backfill.py` |
 | Backfill or record Crystal | `crystal_recorder`; see [Crystal](crystal.md) |
 | Generate checked-in fixtures | `scripts/market_data/fixture.py` |
 | Refresh the catalog | `scripts/market_data/catalog.py` |
@@ -57,6 +58,7 @@ markets to record, by native ID. There is no "all".
 | --- | --- |
 | Databento | `{"instruments": [{"raw_symbol": "SPY"}]}` |
 | Pyth Pro | `{"instruments": [{"pyth_lazer_id": 346}]}` |
+| Tardis | `{"instruments": [{"exchange": "binance-futures", "symbol": "BTCUSDT"}]}` |
 | Perpl | `{"instruments": [{"market_id": 10}]}` |
 | Kuru, KURU2, Crystal | `{"instruments": [{"market_address": "0x..."}]}` |
 | UNIV3 | `{"instruments": [{"chain_id": 143, "pool_address": "0x..."}]}` |
@@ -86,6 +88,7 @@ command to inspect paths before `run`.
 | --- | --- | --- | --- | --- |
 | Databento | `backfill.py --exchange db\|xnas\|arcx\|bats\|xnys\|iexg\|edgx` | Timestamps | None for `mbp-1`/`cmbp-1`/`mbp-10`; most recent `20:30 America/New_York` (or `DATABENTO_MBO_SEED_START_NS`) for `mbo` | None |
 | Pyth Pro | `backfill.py --exchange pyth` | Timestamps | None: every fresh quote is a full image | None |
+| Tardis (13 crypto venues, colo `trds`) | `backfill.py --exchange tardis` | Timestamps | Streams `incremental_book_L2` from `00:00 UTC` and writes a seed snapshot at `WRITE_START_NS` + 1-minute periodic snapshots | None |
 | Kuru (retired) | `backfill.py --exchange kuru` | Blocks | See the storage contract in [the market data spec](../../venues/market-data/kuru.md) | None |
 | Perpl | `backfill.py --exchange perpl` | Blocks | Chain walk at `START_BLOCK - 1` | [Closing orders; V1/V2 and expiry](perpl.md#repairing-recorded-history) |
 | Crystal | `crystal_recorder` with `END_BLOCK` | Blocks | Chain walk at `START_BLOCK - 1` | None |
@@ -96,10 +99,9 @@ command to inspect paths before `run`.
   because the checked-in Kuru fixtures still reproduce from them.
 - **Other on-chain venues**, such as KURU2, backfill by running their recorder
   with `END_BLOCK`.
-- **Live-only venues cannot be backfilled** (Binance, Bitget, Bybit, CDC,
-  Coinbase, Gate, KuCoin, HelloTrade, Hyperliquid, Kraken, Lighter, OKX,
-  Polymarket, Upbit). Stopped recording
-  leaves a gap that only an independent recording can fill. See
+- **Live-only colos (`fal`/`tok`)** cannot be backfilled directly; for the 13
+  Tardis-covered crypto venues, backfill into `trds` and enable
+  `fallback_colos=["trds"]` for replay gap filling. See
   [Live recording setup](../recorder-setup/README.md).
 
 ## Databento

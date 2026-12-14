@@ -124,10 +124,12 @@ def prefetch_market_data(
                         rclone_bin=rclone_bin,
                         runner=runner,
                     )
-                except (subprocess.CalledProcessError, RuntimeError):
-                    if ignore_missing_manifest:
-                        continue
-                    raise
+                except (subprocess.CalledProcessError, RuntimeError) as exc:
+                    if ignore_missing_manifest and _is_missing_remote_manifest_error(exc):
+                        if plan.needs_remote_manifest:
+                            continue
+                    else:
+                        raise
             followup = build_fetch_partition_plan(
                 market_data_root=market_data_root,
                 catalog_root=catalog_root,
@@ -268,6 +270,32 @@ def _segment_action_overlaps_window(
     if segment_end is None:
         return segment_start < end_ns
     return segment_start < end_ns and segment_end > start_ns
+
+
+def _is_missing_remote_manifest_error(exc: Exception) -> bool:
+    if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (3, 4):
+        return True
+    parts = [str(exc)]
+    stderr = getattr(exc, "stderr", None)
+    if isinstance(stderr, str):
+        parts.append(stderr)
+    stdout = getattr(exc, "stdout", None)
+    if isinstance(stdout, str):
+        parts.append(stdout)
+    text = " ".join(parts).lower()
+    if "didn't find section" in text or "failed to create file system" in text:
+        return False
+    return any(
+        needle in text
+        for needle in (
+            "object not found",
+            "directory not found",
+            "doesn't exist",
+            "not found",
+            "nosuchkey",
+            "404",
+        )
+    )
 
 
 def _endpoint_includes_bucket(endpoint: str, bucket: str) -> bool:

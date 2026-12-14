@@ -257,6 +257,19 @@ pub(crate) fn fold_boundary_transition(
         }
     }
 
+    let starts_with_boundary_snapshot = post.first().is_some_and(|pkt| {
+        pkt.timestamp() == boundary_ns
+            && pkt.updates().first().is_some_and(|u| {
+                matches!(
+                    u.payload,
+                    MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(_))
+                )
+            })
+    });
+    if starts_with_boundary_snapshot {
+        return post;
+    }
+
     let (bids, asks) = book.image();
     let boundary_snap = MarketDataPacket::new(snapshot_replay_direct(
         boundary_ns,
