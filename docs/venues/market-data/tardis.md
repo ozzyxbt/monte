@@ -66,9 +66,9 @@ Opaque-ID venues also query their public metadata APIs: Hyperliquid `@index` spo
 
 - **Replay clock:** `receivedTimestampNs` (`local_timestamp` in µs × 1,000).
 - **Venue clock:** `timestampNs` (`timestamp` in µs × 1,000), exposed as `venue_timestamp_ns`.
-- **Measured receive-time offset vs. `tok0`:** Matched on BTC public trades (`2026-12-12 00:15–00:30 UTC`). Sign convention is `tok0_recv − tardis_recv` in ms (**negative** means `tok0` received the trade earlier; **positive** means Tardis received it earlier).
+- **Measured receive-time offset vs. Tokyo live capture:** Matched on BTC public trades (`2026-12-12 00:15–00:30 UTC`) against a live recorder in Tokyo. Sign convention is `tokyo_recv − tardis_recv` in ms (**negative** means the Tokyo recorder received the trade earlier; **positive** means Tardis received it earlier).
 
-  | Venue / Sub-exchange | Tardis ID | `tok0 − tardis` p25 (ms) | **p50 (ms)** | p75 (ms) | `tok0 − venue` p50 (ms) | `tardis − venue` p50 (ms) |
+  | Venue / Sub-exchange | Tardis ID | `tokyo − tardis` p25 (ms) | **p50 (ms)** | p75 (ms) | `tokyo − venue` p50 (ms) | `tardis − venue` p50 (ms) |
   | --- | --- | ---: | ---: | ---: | ---: | ---: |
   | Binance Spot | `binance` | −1.15 | **−1.03** | −0.16 | +2.10 | +2.26 |
   | Binance USDS-M Perp | `binance-futures` | −2.00 | **−1.84** | −1.67 | +1.68 | +3.51 |
@@ -84,10 +84,10 @@ Opaque-ID venues also query their public metadata APIs: Hyperliquid `@index` spo
   | OKX Swap | `okex-swap` | −50.13 | **−49.49** | −48.98 | +3.98 | +53.54 |
   | Upbit Spot | `upbit` | −0.45 | **+1.13** | +9.42 | +95.86 | +92.22 |
 
-  \*Lighter's Tardis `timestamp` field carries a coarser millisecond timestamp rather than the microsecond trade match time; `tok0_recv − tardis_recv` is unaffected.
+  \*Lighter's Tardis `timestamp` field carries a coarser millisecond timestamp rather than the microsecond trade match time; `tokyo_recv − tardis_recv` is unaffected.
 
-  - **Non-Tokyo venues:** Tardis records Coinbase (`coinbase`) and Kraken (`kraken`) close to those exchanges rather than in Tokyo, so Tardis leads `tok0` by **+106 ms** median on Coinbase (p25 +81.2, p75 +131.5) and **+112 ms** median on Kraken (p25 +109.2, p75 +117.2).
-  - **OKX Swap note:** Unlike OKX Spot (−7.6 ms), Tardis's `okex-swap` feed trails `tok0` by a steady **~49.5 ms** (IQR 1.2 ms), indicating its collector for `okex-swap` sits farther from OKX's matching engine or subscribes to a higher-latency stream.
+  - **Non-Tokyo venues:** Tardis records Coinbase (`coinbase`) and Kraken (`kraken`) close to those exchanges rather than in Tokyo, so Tardis leads a Tokyo recorder by **+106 ms** median on Coinbase (p25 +81.2, p75 +131.5) and **+112 ms** median on Kraken (p25 +109.2, p75 +117.2).
+  - **OKX Swap note:** Unlike OKX Spot (−7.6 ms), Tardis's `okex-swap` feed trails a Tokyo recorder by a steady **~49.5 ms** (IQR 1.2 ms), indicating its collector for `okex-swap` sits farther from OKX's matching engine or subscribes to a higher-latency stream.
 
 ## Gaps and Validity
 
