@@ -78,6 +78,7 @@ def prefetch_market_data(
     runner: Runner | None = None,
     segment_window_start: str | int | None = None,
     segment_window_end: str | int | None = None,
+    ignore_missing_manifest: bool = False,
 ) -> list[FetchPlan]:
     window_start_ns = (
         parse_timestamp_ns(segment_window_start)
@@ -117,11 +118,16 @@ def prefetch_market_data(
                 needs_remote_manifest=plan.needs_remote_manifest,
             )
             if manifest_plan.actions:
-                execute_fetch_plan(
-                    manifest_plan,
-                    rclone_bin=rclone_bin,
-                    runner=runner,
-                )
+                try:
+                    execute_fetch_plan(
+                        manifest_plan,
+                        rclone_bin=rclone_bin,
+                        runner=runner,
+                    )
+                except (subprocess.CalledProcessError, RuntimeError):
+                    if ignore_missing_manifest:
+                        continue
+                    raise
             followup = build_fetch_partition_plan(
                 market_data_root=market_data_root,
                 catalog_root=catalog_root,

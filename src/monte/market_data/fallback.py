@@ -311,6 +311,7 @@ def prefetch_tardis_gaps(
                 runner=runner,
                 segment_window_start=tardis_start,
                 segment_window_end=tardis_end,
+                ignore_missing_manifest=True,
             )
             plans.extend(gap_plans)
             if execute:

@@ -168,7 +168,7 @@ PYTHONPATH=src python3 scripts/market_data/backfill.py run \
   OKX, Polymarket, and Upbit), written to `{MARKET_DATA_ROOT}/tardis/<exchange>/events/<symbol>/`
   with 1-minute periodic snapshots and canonical `monte` instrument IDs in each
   segment's `market_definition` header. Store under dedicated colo `trds` so
-  Tardis's GCP Tokyo collector clock never mixes with live `fal`/`tok` colos.
+  Tardis's collector clocks never mix with live `fal`/`tok` colos.
   See [Tardis.dev](../../venues/market-data/tardis.md).
 - **`TARDIS_API_KEY`:** optional for free 1st-of-month UTC sample days; required
   for all other dates.

@@ -489,8 +489,13 @@ pub fn resolve_market(
         }
         TardisExchange::Kraken => {
             expect_kind(exchange, &tardis_symbol, &ds.kind, "spot")?;
-            let (base, quote) = split_pair(&tardis_symbol, '-')?;
-            let (base, quote) = (base.to_owned(), quote.to_owned());
+            let (raw_base, raw_quote) = split_pair(&tardis_symbol, '-')?;
+            let norm = |s: &str| match s.to_ascii_uppercase().as_str() {
+                "XBT" => "BTC".to_owned(),
+                "XDG" => "DOGE".to_owned(),
+                other => other.to_owned(),
+            };
+            let (base, quote) = (norm(raw_base), norm(raw_quote));
             let symbol_part = format!("{base}{quote}");
             validate_ascii_alnum(&tardis_symbol, &symbol_part)?;
             Ok(MarketDefinition {
@@ -689,6 +694,7 @@ fn resolve_hyperliquid_fallback(
         });
     }
 
+    expect_kind(TardisExchange::Hyperliquid, tardis_symbol, ds_kind, "perpetual")?;
     if tardis_symbol.contains('-') || tardis_symbol.contains(':') {
         return Err(format!(
             "Hyperliquid builder-dex perp {tardis_symbol:?} requires Hyperliquid meta \
@@ -717,7 +723,10 @@ pub fn hyperliquid_coin_from_tardis_symbol(tardis_symbol: &str, is_spot: bool) -
         } else {
             tardis_symbol.replace('-', "/")
         }
-    } else if let Some((dex, coin)) = tardis_symbol.split_once('-') {
+    } else if let Some((dex, coin)) = tardis_symbol
+        .split_once('-')
+        .or_else(|| tardis_symbol.split_once(':'))
+    {
         format!("{}:{}", dex.to_ascii_lowercase(), coin)
     } else {
         tardis_symbol.to_owned()
@@ -795,6 +804,9 @@ async fn resolve_polymarket_token(
     gamma_url: &str,
     token_id: &str,
 ) -> Result<String, String> {
+    if !crate::polymarket::is_valid_token_id(token_id) {
+        return Err(format!("invalid Polymarket token_id {token_id:?}"));
+    }
     let url = format!(
         "{}/markets?clob_token_ids={}",
         gamma_url.trim_end_matches('/'),
@@ -859,14 +871,15 @@ pub async fn fetch_definitions(
             .iter()
             .filter(|e| e.exchange == TardisExchange::Hyperliquid)
         {
+            let sym = entry.symbol.trim();
             if let Some(ds) = hl_meta
                 .datasets
                 .symbols
                 .iter()
-                .find(|s| s.id.eq_ignore_ascii_case(&entry.symbol))
+                .find(|s| s.id.eq_ignore_ascii_case(sym))
             {
                 let is_spot = ds.kind == "spot";
-                if is_spot || ds.id.contains('-') {
+                if is_spot || ds.id.contains('-') || ds.id.contains(':') {
                     let coin = hyperliquid_coin_from_tardis_symbol(&ds.id, is_spot);
                     hl_coin_by_symbol.insert(ds.id.clone(), coin.clone());
                     if !hl_coins.contains(&coin) {
@@ -957,11 +970,12 @@ pub async fn fetch_definitions(
         let meta = metas
             .get(&entry.exchange)
             .ok_or_else(|| format!("missing Tardis metadata for {}", entry.exchange))?;
+        let sym = entry.symbol.trim();
         let ds = meta
             .datasets
             .symbols
             .iter()
-            .find(|s| s.id.eq_ignore_ascii_case(&entry.symbol))
+            .find(|s| s.id.eq_ignore_ascii_case(sym))
             .ok_or_else(|| {
                 format!(
                     "Tardis exchange {} lists no CSV dataset symbol {:?}",
@@ -1208,13 +1222,48 @@ mod tests {
             "HYPERLIQUID.HYPEUSDC"
         );
 
+        assert_eq!(
+            hyperliquid_coin_from_tardis_symbol("XYZ:TSLA", false),
+            "xyz:TSLA"
+        );
+        assert_eq!(
+            hyperliquid_coin_from_tardis_symbol("XYZ-TSLA", false),
+            "xyz:TSLA"
+        );
+
         // Kraken
-        let kraken = meta("kraken", &[("BTC-USD", "spot")]);
+        let kraken = meta(
+            "kraken",
+            &[
+                ("BTC-USD", "spot"),
+                ("XBT-USD", "spot"),
+                ("XDG-USD", "spot"),
+                ("ETH-XBT", "spot"),
+            ],
+        );
         assert_eq!(
             resolve_market(TardisExchange::Kraken, "BTC-USD", &kraken, None)
                 .unwrap()
                 .instrument,
             "KRAKEN.BTCUSD"
+        );
+        assert_eq!(
+            resolve_market(TardisExchange::Kraken, "XBT-USD", &kraken, None)
+                .unwrap()
+                .instrument,
+            "KRAKEN.BTCUSD"
+        );
+        assert_eq!(
+            resolve_market(TardisExchange::Kraken, "XDG-USD", &kraken, None)
+                .unwrap()
+                .instrument,
+            "KRAKEN.DOGEUSD"
+        );
+        assert_eq!(
+            resolve_market(TardisExchange::Kraken, "ETH-XBT", &kraken, None)
+                .unwrap()
+                .instrument,
+            "KRAKEN.ETHBTC"
         );
 
         // KuCoin

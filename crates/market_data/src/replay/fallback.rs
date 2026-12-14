@@ -1,26 +1,31 @@
 //! Per-segment (`Tier B`) Tardis fallback planning, colo-to-colo latency
-//! shifting, and provenance tracking.
+//! shifting, boundary folding, and provenance tracking.
 //!
 //! When a primary archive has missing segments (or no archive at all) for a
-//! Tardis-covered venue whose capture colo is known, [`plan_replay_spans`]
+//! Tardis-covered venue whose recording colo is known, [`plan_replay_spans`]
 //! splits `[start_ns, end_ns)` into contiguous [`ReplaySourceSpan`]s backed by
 //! primary segments wherever they exist and by `trds` Tardis segments across
 //! the uncovered gaps, shifted forward by
-//! `get_latency_between_ns(tardis_colo, target_colo)` to simulate local capture
-//! in `target_colo`.
+//! `get_latency_between_ns(tardis_colo, target_colo)` to simulate local
+//! recording in `target_colo`.
 
+use super::binance_book::snapshot_replay_direct;
 use super::recorded_markets::market_dir_name;
 use super::tardis::find_tardis_market_dir;
 use crate::avro_files::{discover_avro_files, parse_avro_file_name};
+use crate::level_events::{Level, LevelChange};
+use crate::local_book::LocalBook;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, SecondsFormat};
 use monte_core::{InstrumentId, Timestamp};
-use monte_engine::MarketDataPacket;
+use monte_engine::{
+    LevelUpdate, MarketDataPacket, MarketDataUpdatePayload, SnapshotUpdate,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Venues whose Tardis collector sits in Tokyo (or Seoul for Upbit, matching
-/// Tokyo live capture latency) and require zero timestamp shift when replayed
+/// Tokyo live recording latency) and require zero timestamp shift when replayed
 /// into `tok`.
 pub const TOKYO_TARDIS_FALLBACK_VENUES: &[&str] = &[
     "BINANCE",
@@ -64,19 +69,19 @@ pub struct ReplaySourceSpan {
     /// for Tardis fallback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colo: Option<String>,
-    /// Physical colo where the data was originally captured (e.g. `"nova"` for
+    /// Physical colo where the data was originally recorded (e.g. `"nova"` for
     /// Tardis Coinbase, `"lon"` for Tardis Kraken, or the primary colo).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture_colo: Option<String>,
+    pub recording_colo: Option<String>,
     pub start_ns: Timestamp,
     pub end_ns: Timestamp,
-    /// Receive-timestamp shift applied to simulate `target_colo` capture time
-    /// from the archive's capture colo (0 for primary or same-colo fallback).
+    /// Receive-timestamp shift applied to simulate `target_colo` receive time
+    /// from the archive's recording colo (0 for primary or same-colo fallback).
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub shift_ns: i64,
 }
 
-/// Return the physical capture colo where Tardis records `exchange`, or `None`
+/// Return the physical recording colo where Tardis records `exchange`, or `None`
 /// if unmeasured/unknown.
 ///
 /// Accepts either a Tardis exchange ID (e.g. `"coinbase"`, `"binance-futures"`,
@@ -84,7 +89,7 @@ pub struct ReplaySourceSpan {
 /// `"OKX"`), case-insensitively.
 ///
 /// Note: `okex-swap` is mapped to `"tok"` (Asia), though measured Tardis
-/// `okex-swap` receive timestamps trail Tokyo live capture by ~49.5 ms.
+/// `okex-swap` receive timestamps trail Tokyo live recordings by ~49.5 ms.
 pub fn get_tardis_colo_for_exchange(exchange: &str) -> Option<&'static str> {
     match exchange.trim().to_ascii_lowercase().as_str() {
         "binance"
@@ -112,7 +117,7 @@ pub fn get_tardis_colo_for_exchange(exchange: &str) -> Option<&'static str> {
 /// colos, or `None` if either colo is unknown.
 ///
 /// Values for `tok ↔ nova` (106 ms) and `tok ↔ lon` (112 ms) come from
-/// measured median BTC trade receive-time offsets between Tokyo live capture
+/// measured median BTC trade receive-time offsets between Tokyo live recordings
 /// and Tardis (`coinbase` in Northern Virginia, `kraken` in London).
 pub fn get_latency_between_ms(colo0: &str, colo1: &str) -> Option<i64> {
     let a = colo0.trim().to_ascii_lowercase();
@@ -145,12 +150,12 @@ pub fn get_latency_between_ns(colo0: &str, colo1: &str) -> Option<i64> {
     get_latency_between_ms(colo0, colo1).map(|ms| ms * 1_000_000)
 }
 
-/// Compute the receive-timestamp shift (in nanoseconds) to simulate capturing
-/// `instrument` in `target_colo` using Tardis's archive captured in
+/// Compute the receive-timestamp shift (in nanoseconds) to simulate recording
+/// `instrument` in `target_colo` using Tardis's archive recorded in
 /// `get_tardis_colo_for_exchange(venue)`.
 ///
-/// Returns `None` if the instrument's venue has no known Tardis capture colo or
-/// `target_colo` is unknown.
+/// Returns `None` if the instrument's venue has no known Tardis recording colo
+/// or `target_colo` is unknown.
 pub fn tardis_shift_ns_for_instrument(
     instrument: &InstrumentId,
     target_colo: &str,
@@ -170,7 +175,7 @@ pub fn allows_tardis_fallback(instrument: &InstrumentId) -> bool {
 }
 
 /// Shift every update's receive `timestamp` in `packet` by `shift_ns`, leaving
-/// `venue_timestamp` untouched.
+/// `venue_timestamp_ns` untouched.
 pub fn shift_packet_timestamps(packet: MarketDataPacket, shift_ns: i64) -> MarketDataPacket {
     if shift_ns == 0 {
         return packet;
@@ -187,8 +192,86 @@ pub fn shift_packet_timestamps(packet: MarketDataPacket, shift_ns: i64) -> Marke
     MarketDataPacket::new(updates)
 }
 
-/// Coalesce contiguous spans from the same source, colos, and shift in a
-/// provenance log.
+/// Fold pre-boundary seed packets (`timestamp < boundary_ns`) from an incoming
+/// source after a `Primary ↔ TardisFallback` transition into a single synthetic
+/// `BookSnapshot` at `boundary_ns`, discarding pre-boundary trades, and append
+/// all `timestamp >= boundary_ns` packets unchanged.
+///
+/// This guarantees strict timestamp monotonicity across source transitions,
+/// prevents duplicate pre-boundary trades, and keeps the consumer book seeded
+/// even when the transition falls on a continuous-replay chunk boundary.
+pub(crate) fn fold_boundary_transition(
+    instrument: &InstrumentId,
+    boundary_ns: Timestamp,
+    packets: Vec<MarketDataPacket>,
+) -> Vec<MarketDataPacket> {
+    let mut book = LocalBook::default();
+    let mut post = Vec::with_capacity(packets.len() + 1);
+    for packet in packets {
+        if packet.timestamp() < boundary_ns {
+            for update in packet.updates() {
+                match &update.payload {
+                    MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snap)) => {
+                        let bids: Vec<Level> = snap
+                            .bids
+                            .iter()
+                            .map(|l| Level {
+                                price: l.price,
+                                size: l.quantity(),
+                            })
+                            .collect();
+                        let asks: Vec<Level> = snap
+                            .asks
+                            .iter()
+                            .map(|l| Level {
+                                price: l.price,
+                                size: l.quantity(),
+                            })
+                            .collect();
+                        book.reset(&bids, &asks);
+                    }
+                    MarketDataUpdatePayload::Level(LevelUpdate::BookUpdate(u)) => {
+                        book.apply(&[LevelChange {
+                            side: u.side,
+                            price: u.price,
+                            size: u.qty_after,
+                        }]);
+                    }
+                    MarketDataUpdatePayload::Level(LevelUpdate::MultiLevelBookUpdate(multi)) => {
+                        let changes: Vec<LevelChange> = multi
+                            .updates
+                            .iter()
+                            .map(|u| LevelChange {
+                                side: u.side,
+                                price: u.price,
+                                size: u.qty_after,
+                            })
+                            .collect();
+                        book.apply(&changes);
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            post.push(packet);
+        }
+    }
+
+    let (bids, asks) = book.image();
+    let boundary_snap = MarketDataPacket::new(snapshot_replay_direct(
+        boundary_ns,
+        instrument.clone(),
+        &bids,
+        &asks,
+    ));
+    let mut out = Vec::with_capacity(post.len() + 1);
+    out.push(boundary_snap);
+    out.extend(post);
+    out
+}
+
+/// Coalesce contiguous/overlapping spans from the same source, colos, and shift
+/// in a provenance log.
 pub fn record_span(spans: &mut Vec<ReplaySourceSpan>, next: ReplaySourceSpan) {
     if next.start_ns >= next.end_ns {
         return;
@@ -196,10 +279,12 @@ pub fn record_span(spans: &mut Vec<ReplaySourceSpan>, next: ReplaySourceSpan) {
     if let Some(last) = spans.last_mut()
         && last.source == next.source
         && last.colo == next.colo
-        && last.capture_colo == next.capture_colo
+        && last.recording_colo == next.recording_colo
         && last.shift_ns == next.shift_ns
         && next.start_ns <= last.end_ns
+        && next.end_ns >= last.start_ns
     {
+        last.start_ns = last.start_ns.min(next.start_ns);
         last.end_ns = last.end_ns.max(next.end_ns);
         return;
     }
@@ -237,7 +322,7 @@ pub fn missing_tardis_fallback_message(
 }
 
 /// Locate the primary market directory for a Tardis-covered venue under
-/// `market_data_root`, or `Ok(None)` if this instrument has no primary capture.
+/// `market_data_root`, or `Ok(None)` if this instrument has no primary recording.
 pub(crate) fn find_primary_market_dir(
     market_data_root: &Path,
     instrument: &InstrumentId,
@@ -271,12 +356,46 @@ pub(crate) fn find_primary_market_dir(
     Ok(None)
 }
 
+fn shift_to_tardis_ns(ts_ns: i64, shift_ns: i64) -> i64 {
+    ts_ns.saturating_sub(shift_ns).max(0)
+}
+
+fn merged_intervals(
+    files: &[PathBuf],
+    start_i64: i64,
+    end_i64: i64,
+) -> Vec<(i64, i64)> {
+    let mut intervals: Vec<(i64, i64)> = Vec::new();
+    for path in files {
+        let Some(file) = parse_avro_file_name(path) else {
+            continue;
+        };
+        let seg_start = file.start_ns.max(start_i64);
+        let seg_end = file.stop_ns.unwrap_or(end_i64).min(end_i64);
+        if seg_start < seg_end {
+            intervals.push((seg_start, seg_end));
+        }
+    }
+    intervals.sort_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1.saturating_add(PRIMARY_ROTATION_TOLERANCE_NS)
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+}
+
 /// Plan contiguous `(Primary | TardisFallback)` spans covering `[start_ns, end_ns)`
 /// in target-colo time.
 ///
 /// Primary segments win wherever they exist. Uncovered gaps (missing segments
 /// or missing instrument archive) are assigned to `TardisFallback` with
-/// `shift_ns` and verified against `fallback_root` at Tardis capture time
+/// `shift_ns` and verified against `fallback_root` at Tardis recording time
 /// `[gap_start - shift_ns, gap_end - shift_ns)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_replay_spans(
@@ -287,44 +406,38 @@ pub(crate) fn plan_replay_spans(
     end_ns: Timestamp,
     shift_ns: i64,
     primary_colo: Option<&str>,
+    require_end_coverage: bool,
 ) -> Result<(Vec<ReplaySourceSpan>, Option<PathBuf>)> {
     let start_i64 = i64::try_from(start_ns).context("start_ts exceeds i64")?;
     let end_i64 = i64::try_from(end_ns).context("end_ts exceeds i64")?;
-    let tardis_capture_colo = instrument
+    let tardis_recording_colo = instrument
         .as_str()
         .split_once('.')
         .and_then(|(venue, _)| get_tardis_colo_for_exchange(venue))
         .map(str::to_owned);
     let primary_colo_owned = primary_colo.map(str::to_owned);
 
-    let mut primary_intervals: Vec<(i64, i64)> = Vec::new();
-    if let Some(primary_dir) = find_primary_market_dir(primary_root, instrument)? {
+    let mut merged = if let Some(primary_dir) = find_primary_market_dir(primary_root, instrument)? {
         let files = discover_avro_files(&primary_dir, start_i64, end_i64)?;
-        for path in files {
-            let Some(file) = parse_avro_file_name(&path) else {
-                continue;
-            };
-            let seg_start = file.start_ns.max(start_i64);
-            let seg_end = file.stop_ns.unwrap_or(end_i64).min(end_i64);
-            if seg_start < seg_end {
-                primary_intervals.push((seg_start, seg_end));
-            }
-        }
-    }
+        merged_intervals(&files, start_i64, end_i64)
+    } else {
+        Vec::new()
+    };
 
-    if primary_intervals.is_empty() {
+    if merged.is_empty() {
         let tardis_dir = verify_tardis_coverage(
             fallback_root,
             instrument,
-            start_i64.saturating_sub(shift_ns),
-            end_i64.saturating_sub(shift_ns),
+            shift_to_tardis_ns(start_i64, shift_ns),
+            shift_to_tardis_ns(end_i64, shift_ns),
             None,
+            require_end_coverage,
         )?;
         return Ok((
             vec![ReplaySourceSpan {
                 source: ReplaySourceKind::TardisFallback,
                 colo: Some("trds".to_owned()),
-                capture_colo: tardis_capture_colo,
+                recording_colo: tardis_recording_colo,
                 start_ns,
                 end_ns,
                 shift_ns,
@@ -333,28 +446,17 @@ pub(crate) fn plan_replay_spans(
         ));
     }
 
-    // Sort and coalesce primary intervals separated by normal segment-rotation
-    // jitter (< PRIMARY_ROTATION_TOLERANCE_NS).
-    primary_intervals.sort_by_key(|&(s, e)| (s, e));
-    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(primary_intervals.len());
-    for (s, e) in primary_intervals {
-        if let Some(last) = merged.last_mut()
-            && s <= last.1.saturating_add(PRIMARY_ROTATION_TOLERANCE_NS)
-        {
-            last.1 = last.1.max(e);
-        } else {
-            merged.push((s, e));
-        }
-    }
-
     // Absorb tiny leading/trailing edge jitter (< MIN_EDGE_FALLBACK_GAP_NS)
     // into primary so a 50ms boundary offset doesn't create a spurious splice.
+    // Skip trailing absorption when require_end_coverage is true so Tardis can
+    // still cover a short uncovered tail.
     if let Some(first) = merged.first_mut()
         && first.0 - start_i64 < MIN_EDGE_FALLBACK_GAP_NS
     {
         first.0 = start_i64;
     }
-    if let Some(last) = merged.last_mut()
+    if !require_end_coverage
+        && let Some(last) = merged.last_mut()
         && end_i64 - last.1 < MIN_EDGE_FALLBACK_GAP_NS
     {
         last.1 = end_i64;
@@ -369,15 +471,16 @@ pub(crate) fn plan_replay_spans(
             let dir = verify_tardis_coverage(
                 fallback_root,
                 instrument,
-                cursor.saturating_sub(shift_ns),
-                p_start.saturating_sub(shift_ns),
+                shift_to_tardis_ns(cursor, shift_ns),
+                shift_to_tardis_ns(p_start, shift_ns),
                 cached_tardis_dir.as_deref(),
+                false,
             )?;
             cached_tardis_dir = Some(dir);
             spans.push(ReplaySourceSpan {
                 source: ReplaySourceKind::TardisFallback,
                 colo: Some("trds".to_owned()),
-                capture_colo: tardis_capture_colo.clone(),
+                recording_colo: tardis_recording_colo.clone(),
                 start_ns: cursor as Timestamp,
                 end_ns: p_start as Timestamp,
                 shift_ns,
@@ -386,7 +489,7 @@ pub(crate) fn plan_replay_spans(
         spans.push(ReplaySourceSpan {
             source: ReplaySourceKind::Primary,
             colo: primary_colo_owned.clone(),
-            capture_colo: primary_colo_owned.clone(),
+            recording_colo: primary_colo_owned.clone(),
             start_ns: p_start as Timestamp,
             end_ns: p_end as Timestamp,
             shift_ns: 0,
@@ -398,15 +501,16 @@ pub(crate) fn plan_replay_spans(
         let dir = verify_tardis_coverage(
             fallback_root,
             instrument,
-            cursor.saturating_sub(shift_ns),
-            end_i64.saturating_sub(shift_ns),
+            shift_to_tardis_ns(cursor, shift_ns),
+            shift_to_tardis_ns(end_i64, shift_ns),
             cached_tardis_dir.as_deref(),
+            require_end_coverage,
         )?;
         cached_tardis_dir = Some(dir);
         spans.push(ReplaySourceSpan {
             source: ReplaySourceKind::TardisFallback,
             colo: Some("trds".to_owned()),
-            capture_colo: tardis_capture_colo,
+            recording_colo: tardis_recording_colo,
             start_ns: cursor as Timestamp,
             end_ns: end_i64 as Timestamp,
             shift_ns,
@@ -422,6 +526,7 @@ fn verify_tardis_coverage(
     gap_start: i64,
     gap_end: i64,
     cached_dir: Option<&Path>,
+    require_end_coverage: bool,
 ) -> Result<PathBuf> {
     let tardis_dir = match cached_dir {
         Some(dir) => dir.to_path_buf(),
@@ -434,7 +539,24 @@ fn verify_tardis_coverage(
         },
     };
     let files = discover_avro_files(&tardis_dir, gap_start, gap_end)?;
-    if files.is_empty() {
+    let covered = merged_intervals(&files, gap_start, gap_end);
+    if covered.is_empty() {
+        bail!(
+            "{}",
+            missing_tardis_fallback_message(instrument, gap_start, gap_end, fallback_root)
+        );
+    }
+    // Check that Tardis covers the full gap (tolerating < 1s edge jitter unless
+    // strict end coverage is required).
+    let leading_ok = covered[0].0 - gap_start < MIN_EDGE_FALLBACK_GAP_NS;
+    let trailing_ok = if require_end_coverage {
+        covered.last().is_some_and(|&(_, e)| e >= gap_end)
+    } else {
+        covered
+            .last()
+            .is_some_and(|&(_, e)| gap_end - e < MIN_EDGE_FALLBACK_GAP_NS)
+    };
+    if covered.len() != 1 || !leading_ok || !trailing_ok {
         bail!(
             "{}",
             missing_tardis_fallback_message(instrument, gap_start, gap_end, fallback_root)

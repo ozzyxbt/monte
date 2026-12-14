@@ -5,7 +5,7 @@
 //!
 //! Replays `Snapshot`, `L2Update`, `Trade`, and `Bbo` rows into normalized
 //! `MarketDataPacket`s under the underlying venue's canonical `InstrumentId`
-//! (`BINANCE.*`, `BYBIT.*`, `OKX.*`, `HYPERLIQUID.*`).
+//! across all 13 Tardis-supported crypto venues.
 //!
 //! Because Tardis `book_ticker` (`Bbo`) can arrive ahead of throttled L2 depth
 //! (`incremental_book_L2`), [`TardisBookState`] overlays fresher `Bbo` updates
@@ -359,6 +359,12 @@ impl TardisBookState {
     ) -> (Vec<Level>, Vec<Level>) {
         self.raw_book.reset(bids, asks);
         self.seeded = !bids.is_empty() || !asks.is_empty();
+        if !self.seeded {
+            self.last_depth_ts_ns = None;
+            self.last_bbo = None;
+            self.overlaid.clear();
+            return (Vec::new(), Vec::new());
+        }
         self.last_depth_ts_ns = Some(
             self.last_depth_ts_ns
                 .map_or(venue_ts_ns, |prev| prev.max(venue_ts_ns)),
@@ -443,13 +449,6 @@ impl TardisBookState {
                 out.insert(key, new_size);
             }
         }
-        for (&key, &new_size) in &self.overlaid {
-            let (side, price) = key_to_side_price(key);
-            let raw = self.raw_book.size_at(side, price);
-            if new_size != raw {
-                out.entry(key).or_insert(new_size);
-            }
-        }
         out.into_iter()
             .map(|(k, size)| {
                 let (side, price) = key_to_side_price(k);
@@ -464,7 +463,7 @@ impl TardisBookState {
         bid: Option<(f64, f64)>,
         ask: Option<(f64, f64)>,
     ) -> Vec<LevelChange> {
-        if !self.seeded {
+        if !self.seeded || (bid.is_none() && ask.is_none()) {
             return Vec::new();
         }
         // Ignore a crossed/locked BBO.

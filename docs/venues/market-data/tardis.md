@@ -66,7 +66,7 @@ Opaque-ID venues also query their public metadata APIs: Hyperliquid `@index` spo
 
 - **Replay clock:** `receivedTimestampNs` (`local_timestamp` in µs × 1,000).
 - **Venue clock:** `timestampNs` (`timestamp` in µs × 1,000), exposed as `venue_timestamp_ns`.
-- **Measured receive-time offset vs. Tokyo live capture:** Matched on BTC public trades (`2026-12-12 00:15–00:30 UTC`) against a live recorder in Tokyo. Sign convention is `tokyo_recv − tardis_recv` in ms (**negative** means the Tokyo recorder received the trade earlier; **positive** means Tardis received it earlier).
+- **Measured receive-time offset vs. Tokyo live recordings:** Matched on BTC public trades (`2026-12-12 00:15–00:30 UTC`) against a live recorder in Tokyo. Sign convention is `tokyo_recv − tardis_recv` in ms (**negative** means the Tokyo recorder received the trade earlier; **positive** means Tardis received it earlier).
 
   | Venue / Sub-exchange | Tardis ID | `tokyo − tardis` p25 (ms) | **p50 (ms)** | p75 (ms) | `tokyo − venue` p50 (ms) | `tardis − venue` p50 (ms) |
   | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -91,7 +91,7 @@ Opaque-ID venues also query their public metadata APIs: Hyperliquid `@index` spo
 
 ## Gaps and Validity
 
-- **Daily reconnect gap:** Tardis re-subscribes WebSockets at `00:00 UTC` each day to capture fresh snapshots (typically a 300–3000 ms gap).
+- **Daily reconnect gap:** Tardis re-subscribes WebSockets at `00:00 UTC` each day to record fresh snapshots (typically a 300–3000 ms gap).
 - **Optional `book_ticker` / `trades`:** On historical dates before a venue's `book_ticker` dataset existed (HTTP 404), `tardis_backfill` skips `book_ticker` cleanly and continues with `incremental_book_L2` + `trades`.
 - **Feed validity** follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
 
@@ -124,6 +124,8 @@ Opaque-ID venues also query their public metadata APIs: Hyperliquid `@index` spo
   | `TARDIS_API_URL` | No | `https://api.tardis.dev/v1` | Metadata API base URL |
   | `TARDIS_DATASETS_URL` | No | `https://datasets.tardis.dev/v1` | Datasets base URL (also accepts `file:///path` for local fixtures/tests) |
   | `HYPERLIQUID_INFO_URL` | No | `https://api.hyperliquid.xyz/info` | Used when resolving Hyperliquid `@index` spot or builder-dex symbols |
+  | `LIGHTER_REST_URL` | No | `https://mainnet.zklighter.elliot.ai` | Used when resolving Lighter numeric `market_id` symbols via `orderBooks` |
+  | `POLYMARKET_GAMMA_URL` | No | `https://gamma-api.polymarket.com` | Used when resolving Polymarket CLOB `token_id` symbols |
   | `MARKET_DATA_RECORDED_INSTRUMENTS` | Yes | *(none)* | Path to JSON file listing `{ "exchange", "symbol" }` entries |
   | `MARKET_DATA_SEGMENT_SPOOL` | Yes | *(none)* | Spool directory, or `none` for unregistered/local runs |
 
@@ -153,15 +155,15 @@ PYTHONPATH=src python3 scripts/market_data/backfill.py run \
   --segment-seconds 900
 ```
 
-### Gap-filling live captures with `trds`
+### Gap-filling live recordings with `trds`
 
-To fill missing 15-minute segments (or unrecorded instruments) in a primary colo's captures (`tok`, `fal`, etc.) from the `trds` archive at replay time:
+To fill missing 15-minute segments (or unrecorded instruments) in a primary colo's recordings (`tok`, `fal`, etc.) from the `trds` archive at replay time:
 
-- **Colo-to-colo timestamp shifting:** Each Tardis exchange is mapped to the colo where Tardis captures it via `get_tardis_colo_for_exchange(exchange)` (`tok` for Tokyo-native exchanges + Upbit, `nova` for Coinbase, `lon` for Kraken and Polymarket), and inter-colo one-way propagation latency comes from `get_latency_between(colo0, colo1)` (e.g. `tok ↔ nova = 106 ms`, `tok ↔ lon = 112 ms`, `tok ↔ fal = 118 ms`, `fal ↔ nova = 45 ms`, `fal ↔ lon = 12 ms`).
-  - When replaying `trds` into `target_colo`, the reader queries Tardis at `[start_ns - shift_ns, end_ns - shift_ns)` and shifts emitted packet receive timestamps forward by `+shift_ns` (leaving `venue_timestamp` untouched) to simulate local capture in `target_colo`.
+- **Colo-to-colo timestamp shifting:** Each Tardis exchange is mapped to the colo where Tardis records it via `get_tardis_colo_for_exchange(exchange)` (`tok` for Tokyo-native exchanges + Upbit, `nova` for Coinbase, `lon` for Kraken and Polymarket), and inter-colo one-way propagation latency comes from `get_latency_between(colo0, colo1)` (e.g. `tok ↔ nova = 106 ms`, `tok ↔ lon = 112 ms`, `tok ↔ fal = 118 ms`, `fal ↔ nova = 45 ms`, `fal ↔ lon = 12 ms`).
+  - When replaying `trds` into `target_colo`, the reader queries Tardis at `[start_ns - shift_ns, end_ns - shift_ns)` and shifts emitted packet receive timestamps forward by `+shift_ns` (leaving `venue_timestamp_ns` untouched) to simulate local recording in `target_colo`.
 - **Python research config:** Set `fallback_colos=["trds"]` on `HistoricalResearchConfig(colo="tok", fallback_colos=("trds",), ...)` (works for any known primary colo in `tok`, `fal`, `nova`, `lon`).
-  - `prefetch` fetches `trds` segments only for uncovered gaps in the primary catalog (shifted to Tardis capture time). Fallback is **archive-only**: if `trds` is also missing a gap, prefetch and replay fail with the exact `scripts/market_data/backfill.py run --exchange tardis ...` command needed to populate it.
-- **Rust replay binaries:** Pass `MARKET_DATA_FALLBACK_ROOT=/data/market_data/trds` and `MARKET_DATA_COLO=<primary_colo>` (set automatically by `HistoricalResearchClient.sample_signals`). At each `primary ↔ tardis_fallback` boundary, `HistoricalMarketDataReader` emits an empty `BookSnapshot` unseed marker and re-seeds cleanly from the incoming archive.
-- **Provenance manifest:** Set `MARKET_DATA_PROVENANCE_PATH=/path/to/source_manifest.json` (written automatically to `<output_path>.source_manifest.json` by `HistoricalResearchClient.sample_signals` and to `source_manifest.json` in the simulation output directory by `StrategySimulation.run` / `StrategySimulationBatch.run`) to record the exact coalesced `(source, colo, capture_colo, start_ns, end_ns, shift_ns)` spans replayed for every instrument.
+  - `prefetch` fetches `trds` segments only for uncovered gaps in the primary catalog (shifted to Tardis recording time). Fallback is **archive-only**: if `trds` is also missing a gap, prefetch and replay fail with the exact `scripts/market_data/backfill.py run --exchange tardis ...` command needed to populate it.
+- **Rust replay binaries:** Pass `MARKET_DATA_FALLBACK_ROOT=/data/market_data/trds` and `MARKET_DATA_COLO=<primary_colo>` (set automatically by `HistoricalResearchClient.sample_signals` and `RemoteHistoricalResearchClient`). At each `primary ↔ tardis_fallback` boundary, `HistoricalMarketDataReader` folds pre-boundary seed state into a single `BookSnapshot` at the transition timestamp so timestamps stay monotonic and the book stays seeded.
+- **Provenance manifest:** Set `MARKET_DATA_PROVENANCE_PATH=/path/to/source_manifest.json` (written automatically to `<output_path>.source_manifest.json` by `HistoricalResearchClient.sample_signals` and to `source_manifest.json` in the simulation output directory by `StrategySimulation.run` / `StrategySimulationBatch.run`) to record the exact coalesced `(source, colo, recording_colo, start_ns, end_ns, shift_ns)` spans replayed for every instrument.
 
 

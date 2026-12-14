@@ -523,7 +523,7 @@ async fn tier_b_fallback_splices_missing_segments_and_tracks_provenance() {
         Some(&vec![ReplaySourceSpan {
             source: ReplaySourceKind::TardisFallback,
             colo: Some("trds".to_owned()),
-            capture_colo: Some("tok".to_owned()),
+            recording_colo: Some("tok".to_owned()),
             start_ns: write_start_ns as u64,
             end_ns: write_end_ns as u64,
             shift_ns: 0,
@@ -647,7 +647,7 @@ async fn cross_colo_tardis_fallback_shifts_coinbase_receive_timestamps_for_tok()
             if let MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(_)) =
                 &update.payload
             {
-                // Receive timestamp shifted by +106ms; venue_timestamp untouched!
+                // Receive timestamp shifted by +106ms; venue_timestamp_ns untouched!
                 assert_eq!(
                     update.timestamp(),
                     (trade_local_us * 1_000 + expected_shift_ns) as u64
@@ -667,13 +667,281 @@ async fn cross_colo_tardis_fallback_shifts_coinbase_receive_timestamps_for_tok()
         Some(&vec![ReplaySourceSpan {
             source: ReplaySourceKind::TardisFallback,
             colo: Some("trds".to_owned()),
-            capture_colo: Some("nova".to_owned()),
+            recording_colo: Some("nova".to_owned()),
             start_ns: (write_start_ns + expected_shift_ns) as u64,
             end_ns: (write_end_ns + expected_shift_ns) as u64,
             shift_ns: expected_shift_ns,
         }])
     );
 }
+
+#[tokio::test]
+async fn mid_day_seed_snapshot_does_not_leak_future_delta() {
+    let tmp = TempDir::new("midday-no-lookahead");
+    let datasets_root = tmp.0.join("datasets");
+    let market_data_root = tmp.0.join("market_data");
+
+    let day_start_us: i64 = 1_796_083_200_000_000;
+    let write_start_ns = (day_start_us + 10_000_000) * 1_000;
+    let write_end_ns = (day_start_us + 30_000_000) * 1_000;
+
+    // Pre-window bid is 100.0 @ 5.0; future delta at t+15s changes bid to 100.0 @ 9.0.
+    // The seed snapshot at write_start_ns MUST still show 5.0, not 9.0.
+    let l2_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n\
+         binance,BTCUSDT,{t0},{t0},true,bid,100.0,5.0\n\
+         binance,BTCUSDT,{t0},{t0},true,ask,101.0,4.0\n\
+         binance,BTCUSDT,{t15},{t15},false,bid,100.0,9.0\n",
+        t0 = day_start_us + 1_000_000,
+        t15 = day_start_us + 15_000_000,
+    );
+    write_gz(
+        &datasets_root.join("binance/incremental_book_L2/2026/12/01/BTCUSDT.csv.gz"),
+        &l2_csv,
+    );
+
+    let def = MarketDefinition {
+        schema_version: DEFINITION_SCHEMA_VERSION,
+        instrument: "BINANCE.BTCUSDT".to_owned(),
+        tardis_exchange: TardisExchange::Binance,
+        tardis_symbol: "BTCUSDT".to_owned(),
+        kind: MarketKind::Spot,
+        base: Some("BTC".to_owned()),
+        quote: Some("USDT".to_owned()),
+    };
+    let config = BackfillConfig::for_definition(
+        market_data_root.join("tardis"),
+        format!("file://{}", datasets_root.display()),
+        write_start_ns,
+        write_end_ns,
+        Some(Duration::from_secs(900)),
+        def,
+        false,
+        false,
+    )
+    .unwrap();
+    run_backfill(config).await.unwrap();
+
+    let reader = HistoricalMarketDataReader::new(Some(market_data_root)).unwrap();
+    let packets = reader
+        .load_packets(
+            &InstrumentId::new("BINANCE.BTCUSDT"),
+            write_start_ns as u64,
+            write_end_ns as u64,
+        )
+        .unwrap();
+
+    let first_snap = packets
+        .iter()
+        .flat_map(|p| p.updates())
+        .find_map(|u| match &u.payload {
+            MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(s)) => Some((u, s)),
+            _ => None,
+        })
+        .expect("expected initial seed snapshot");
+    assert_eq!(first_snap.0.timestamp(), write_start_ns as u64);
+    assert!(
+        first_snap.0.header.venue_timestamp_ns.unwrap() <= write_start_ns as u64,
+        "seed snapshot venue_timestamp_ns leaked future timestamp"
+    );
+    assert_eq!(
+        first_snap.1.bids[0].quantity(),
+        5.0,
+        "seed snapshot leaked future delta qty 9.0"
+    );
+}
+
+#[tokio::test]
+async fn primary_to_tardis_to_primary_splice_preserves_monotonicity_book_and_provenance() {
+    use crate::level_events::{Level, LevelPayload};
+    use crate::recorder_common::AvroCodecChoice;
+    use crate::replay::{HistoricalReplayRun, ReplaySourceKind, ReplaySourceSpan};
+    use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
+    use apache_avro::{Schema, types::Value};
+
+    let tmp = TempDir::new("splice-p-t-p");
+    let datasets_root = tmp.0.join("datasets");
+    let primary_root = tmp.0.join("tok");
+    let fallback_root = tmp.0.join("trds");
+
+    // 2026-12-01 00:00:00 UTC -> 3-minute window:
+    //   [0s, 60s):    Primary (Upbit native Avro)
+    //   [60s, 120s):  Missing in primary -> TardisFallback (trds)
+    //   [120s, 180s): Primary (Upbit native Avro)
+    let day_start_us: i64 = 1_796_083_200_000_000;
+    let t0 = day_start_us * 1_000;
+    let t60 = (day_start_us + 60_000_000) * 1_000;
+    let t120 = (day_start_us + 120_000_000) * 1_000;
+    let t180 = (day_start_us + 180_000_000) * 1_000;
+
+    // Write two primary Upbit segments: [t0, t60) and [t120, t180).
+    let schema: &'static Schema = Box::leak(Box::new(
+        Schema::parse_str(include_str!("../../schemas/upbit_market_event.avsc")).unwrap(),
+    ));
+    let upbit_def = serde_json::json!({
+        "schema_version": 1,
+        "instrument": "UPBIT.BTCKRW",
+        "market": "KRW-BTC",
+    })
+    .to_string();
+    let write_primary_seg = |seg_start: i64, seg_end: i64, bid_px: f64, ask_px: f64| {
+        let mut writer = RotatingAvroWriter::new(RotatingWriterSpec {
+            schema,
+            codec: AvroCodecChoice::Deflate.codec(),
+            dataset_dir: primary_root.join("upbit").join("events"),
+            market_dir: "KRW-BTC".to_owned(),
+            recording_start_ns: seg_start,
+            segment_duration: Some(Duration::from_secs(60)),
+            metadata: vec![("market_definition".to_owned(), upbit_def.clone())],
+            label: "upbit-test",
+        });
+        for offset_s in [1_i64, 59_i64] {
+            let ts = seg_start + offset_s * 1_000_000_000;
+            let payload: LevelPayload<()> = LevelPayload::Snapshot {
+                bids: vec![Level {
+                    price: bid_px,
+                    size: 2.0,
+                }],
+                asks: vec![Level {
+                    price: ask_px,
+                    size: 3.0,
+                }],
+            };
+            let record = Value::Record(vec![
+                ("eventType".to_owned(), payload.event_type()),
+                ("sequenceNumber".to_owned(), Value::Long(offset_s)),
+                ("sourceSequence".to_owned(), Value::Union(0, Box::new(Value::Null))),
+                (
+                    "eventTimestampNs".to_owned(),
+                    Value::Union(1, Box::new(Value::Long(ts))),
+                ),
+                ("timestampNs".to_owned(), Value::Long(ts)),
+                ("receivedTimestampNs".to_owned(), Value::Long(ts)),
+                ("market".to_owned(), Value::String("KRW-BTC".to_owned())),
+                ("symbol".to_owned(), Value::String("UPBIT.BTCKRW".to_owned())),
+                ("payload".to_owned(), payload.to_avro()),
+            ]);
+            writer.append(ts, record).unwrap();
+        }
+        writer.close_at(seg_end).unwrap();
+    };
+    write_primary_seg(t0, t60, 100.0, 101.0);
+    write_primary_seg(t120, t180, 104.0, 105.0);
+
+    // Write Tardis archive covering full [t0, t180) with distinct price 102/103 during [t60, t120).
+    let l2_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n\
+         upbit,KRW-BTC,{s0},{s0},true,bid,102.0,5.0\n\
+         upbit,KRW-BTC,{s0},{s0},true,ask,103.0,6.0\n\
+         upbit,KRW-BTC,{s75},{s75},false,bid,102.5,4.0\n",
+        s0 = day_start_us + 1_000_000,
+        s75 = day_start_us + 75_000_000,
+    );
+    write_gz(
+        &datasets_root.join("upbit/incremental_book_L2/2026/12/01/KRW-BTC.csv.gz"),
+        &l2_csv,
+    );
+    let tardis_def = MarketDefinition {
+        schema_version: DEFINITION_SCHEMA_VERSION,
+        instrument: "UPBIT.BTCKRW".to_owned(),
+        tardis_exchange: TardisExchange::Upbit,
+        tardis_symbol: "KRW-BTC".to_owned(),
+        kind: MarketKind::Spot,
+        base: Some("BTC".to_owned()),
+        quote: Some("KRW".to_owned()),
+    };
+    let config = BackfillConfig::for_definition(
+        fallback_root.join("tardis"),
+        format!("file://{}", datasets_root.display()),
+        t0,
+        t180,
+        Some(Duration::from_secs(900)),
+        tardis_def,
+        false,
+        false,
+    )
+    .unwrap();
+    run_backfill(config).await.unwrap();
+
+    let instrument = InstrumentId::new("UPBIT.BTCKRW");
+    let reader = HistoricalMarketDataReader::new(Some(primary_root))
+        .unwrap()
+        .with_fallback_market_data_root(Some(fallback_root))
+        .with_target_colo(Some("tok".to_owned()));
+
+    // Test continuous chunked replay WITH require_end_coverage (exercises upfront probe!).
+    let run = HistoricalReplayRun::new(reader, [instrument.clone()], t0 as u64, t180 as u64)
+        .unwrap()
+        .with_end_coverage_required();
+    let mut stream = run
+        .load_continuous_packet_stream(60 * 1_000_000_000)
+        .unwrap();
+    let packets: Vec<_> = stream.by_ref().collect();
+    stream.take_error().unwrap();
+
+    // 1) Timestamps must be strictly non-decreasing across both transitions.
+    for pair in packets.windows(2) {
+        assert!(
+            pair[0].timestamp() <= pair[1].timestamp(),
+            "non-monotonic timestamps across splice: {} > {}",
+            pair[0].timestamp(),
+            pair[1].timestamp()
+        );
+    }
+
+    // 2) Boundary snapshot at t60 (entering TardisFallback) must be seeded with 102.0 (not empty).
+    let mut saw_t60_seeded = false;
+    let mut saw_t120_primary = false;
+    for packet in &packets {
+        for update in packet.updates() {
+            if let MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snap)) =
+                &update.payload
+            {
+                if packet.timestamp() == t60 as u64 && !snap.bids.is_empty() {
+                    assert_eq!(snap.bids[0].price, 102.0);
+                    saw_t60_seeded = true;
+                }
+                if packet.timestamp() >= t120 as u64 && !snap.bids.is_empty() && snap.bids[0].price == 104.0 {
+                    saw_t120_primary = true;
+                }
+            }
+        }
+    }
+    assert!(saw_t60_seeded, "expected seeded boundary snapshot at t60");
+    assert!(saw_t120_primary, "expected resumed primary snapshot at >= t120");
+
+    // 3) Provenance must contain all 3 spans in order (upfront probe must not swallow chunks).
+    assert_eq!(
+        run.provenance().get(&instrument),
+        Some(&vec![
+            ReplaySourceSpan {
+                source: ReplaySourceKind::Primary,
+                colo: Some("tok".to_owned()),
+                recording_colo: Some("tok".to_owned()),
+                start_ns: t0 as u64,
+                end_ns: t60 as u64,
+                shift_ns: 0,
+            },
+            ReplaySourceSpan {
+                source: ReplaySourceKind::TardisFallback,
+                colo: Some("trds".to_owned()),
+                recording_colo: Some("tok".to_owned()),
+                start_ns: t60 as u64,
+                end_ns: t120 as u64,
+                shift_ns: 0,
+            },
+            ReplaySourceSpan {
+                source: ReplaySourceKind::Primary,
+                colo: Some("tok".to_owned()),
+                recording_colo: Some("tok".to_owned()),
+                start_ns: t120 as u64,
+                end_ns: t180 as u64,
+                shift_ns: 0,
+            },
+        ])
+    );
+}
+
 
 
 

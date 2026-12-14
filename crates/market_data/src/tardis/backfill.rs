@@ -47,6 +47,7 @@ impl BackfillApp {
     pub(crate) async fn run(&self) -> Result<()> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(60))
             .build()
             .context("failed to build Tardis datasets HTTP client")?;
 
@@ -133,6 +134,7 @@ impl BackfillApp {
             state.process_day(&mut l2, trades.as_mut(), bbo.as_mut(), &mut writer)?;
         }
 
+        state.flush_trailing_snapshots(&mut writer)?;
         writer.close_at(self.config.write_end_ns)?;
         eprintln!(
             "Tardis backfill complete for {} ({}/{}): {} rows written",
@@ -216,12 +218,28 @@ impl BackfillApp {
                     let mut file = File::create(&dest).with_context(|| {
                         format!("failed to create temp file {}", dest.display())
                     })?;
-                    while let Some(bytes) = resp
-                        .chunk()
-                        .await
-                        .with_context(|| format!("failed reading response body from {url}"))?
-                    {
-                        file.write_all(&bytes)?;
+                    let mut stream_err: Option<reqwest::Error> = None;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(bytes)) => file.write_all(&bytes)?,
+                            Ok(None) => break,
+                            Err(err) => {
+                                stream_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = stream_err {
+                        drop(file);
+                        let _ = std::fs::remove_file(&dest);
+                        if attempt == MAX_DOWNLOAD_ATTEMPTS {
+                            return Err(err).with_context(|| {
+                                format!("failed reading response body from {url} after {attempt} attempts")
+                            });
+                        }
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(16));
+                        continue;
                     }
                     file.flush()?;
                     return Ok(Some(dest));
@@ -328,7 +346,7 @@ impl MarketBackfillState {
     ) -> Result<()> {
         if batch.is_snapshot {
             self.book.reset(&batch.bids, &batch.asks);
-            self.book_seeded = !batch.bids.is_empty() || !batch.asks.is_empty();
+            self.book_seeded = true;
             self.last_book_venue_ts_ns = batch.timestamp_ns;
 
             if batch.received_timestamp_ns >= self.write_start_ns {
@@ -347,23 +365,26 @@ impl MarketBackfillState {
                     .saturating_add(SNAPSHOT_INTERVAL_NS);
             }
         } else {
+            // Emit seed/periodic snapshot BEFORE mutating self.book so a
+            // mid-day seed snapshot at write_start_ns never leaks future delta
+            // state, and periodic snapshots aren't followed by a duplicate delta.
+            if batch.received_timestamp_ns >= self.write_start_ns {
+                self.maybe_emit_seed_or_periodic_snapshot(batch.received_timestamp_ns, writer)?;
+            }
             self.book.apply(&batch.changes);
             self.last_book_venue_ts_ns = batch.timestamp_ns;
 
-            if batch.received_timestamp_ns >= self.write_start_ns {
-                self.maybe_emit_seed_or_periodic_snapshot(batch.received_timestamp_ns, writer)?;
-                if !batch.changes.is_empty() {
-                    let event = TardisEvent {
-                        timestamp_ns: batch.timestamp_ns,
-                        received_timestamp_ns: batch.received_timestamp_ns,
-                        exchange: self.exchange.clone(),
-                        symbol: self.symbol.clone(),
-                        payload: TardisPayload::L2Update {
-                            changes: batch.changes,
-                        },
-                    };
-                    self.write_event(&event, writer)?;
-                }
+            if batch.received_timestamp_ns >= self.write_start_ns && !batch.changes.is_empty() {
+                let event = TardisEvent {
+                    timestamp_ns: batch.timestamp_ns,
+                    received_timestamp_ns: batch.received_timestamp_ns,
+                    exchange: self.exchange.clone(),
+                    symbol: self.symbol.clone(),
+                    payload: TardisPayload::L2Update {
+                        changes: batch.changes,
+                    },
+                };
+                self.write_event(&event, writer)?;
             }
         }
         Ok(())
@@ -390,19 +411,52 @@ impl MarketBackfillState {
             self.write_event(&event, writer)?;
             self.emitted_initial_snapshot = true;
             self.next_snapshot_ns = snapshot_recv_ns.saturating_add(SNAPSHOT_INTERVAL_NS);
-            return Ok(());
         }
-        if event_recv_ns >= self.next_snapshot_ns {
+        while event_recv_ns >= self.next_snapshot_ns {
             let (bids, asks) = self.book.image();
+            let snap_recv_ns = self.next_snapshot_ns;
             let event = TardisEvent {
                 timestamp_ns: self.last_book_venue_ts_ns,
-                received_timestamp_ns: event_recv_ns,
+                received_timestamp_ns: snap_recv_ns,
                 exchange: self.exchange.clone(),
                 symbol: self.symbol.clone(),
                 payload: TardisPayload::Snapshot { bids, asks },
             };
             self.write_event(&event, writer)?;
-            self.next_snapshot_ns = event_recv_ns.saturating_add(SNAPSHOT_INTERVAL_NS);
+            self.next_snapshot_ns = snap_recv_ns.saturating_add(SNAPSHOT_INTERVAL_NS);
+        }
+        Ok(())
+    }
+
+    fn flush_trailing_snapshots(&mut self, writer: &mut RotatingAvroWriter) -> Result<()> {
+        if !self.book_seeded || self.write_start_ns >= self.write_end_ns {
+            return Ok(());
+        }
+        if !self.emitted_initial_snapshot {
+            let (bids, asks) = self.book.image();
+            let event = TardisEvent {
+                timestamp_ns: self.last_book_venue_ts_ns,
+                received_timestamp_ns: self.write_start_ns,
+                exchange: self.exchange.clone(),
+                symbol: self.symbol.clone(),
+                payload: TardisPayload::Snapshot { bids, asks },
+            };
+            self.write_event(&event, writer)?;
+            self.emitted_initial_snapshot = true;
+            self.next_snapshot_ns = self.write_start_ns.saturating_add(SNAPSHOT_INTERVAL_NS);
+        }
+        while self.next_snapshot_ns < self.write_end_ns {
+            let (bids, asks) = self.book.image();
+            let snap_recv_ns = self.next_snapshot_ns;
+            let event = TardisEvent {
+                timestamp_ns: self.last_book_venue_ts_ns,
+                received_timestamp_ns: snap_recv_ns,
+                exchange: self.exchange.clone(),
+                symbol: self.symbol.clone(),
+                payload: TardisPayload::Snapshot { bids, asks },
+            };
+            self.write_event(&event, writer)?;
+            self.next_snapshot_ns = snap_recv_ns.saturating_add(SNAPSHOT_INTERVAL_NS);
         }
         Ok(())
     }

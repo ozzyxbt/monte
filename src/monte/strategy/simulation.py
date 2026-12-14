@@ -331,10 +331,13 @@ class StrategySimulationBatch:
         config_path.write_text(self.to_json(), encoding="utf-8")
 
         merged_env = dict(env or {})
-        merged_env.setdefault(
-            "MARKET_DATA_PROVENANCE_PATH",
-            str(config_path.parent / "source_manifest.json"),
-        )
+        if (
+            "MARKET_DATA_PROVENANCE_PATH" not in merged_env
+            and "MARKET_DATA_PROVENANCE_PATH" not in os.environ
+        ):
+            merged_env["MARKET_DATA_PROVENANCE_PATH"] = str(
+                config_path.parent / "source_manifest.json"
+            )
         completed = run_strategy_simulation_binary(
             config_path, repo_root, cargo=cargo, env=merged_env
         )
@@ -456,10 +459,13 @@ class StrategySimulation:
         config_path.write_text(self.to_json(), encoding="utf-8")
 
         merged_env = dict(env or {})
-        merged_env.setdefault(
-            "MARKET_DATA_PROVENANCE_PATH",
-            str(config_path.parent / "source_manifest.json"),
-        )
+        if (
+            "MARKET_DATA_PROVENANCE_PATH" not in merged_env
+            and "MARKET_DATA_PROVENANCE_PATH" not in os.environ
+        ):
+            merged_env["MARKET_DATA_PROVENANCE_PATH"] = str(
+                config_path.parent / "source_manifest.json"
+            )
         completed = run_strategy_simulation_binary(
             config_path, repo_root, cargo=cargo, env=merged_env
         )

@@ -493,6 +493,18 @@ impl HistoricalMarketDataReader {
         self
     }
 
+    /// Clone this reader with a detached provenance map so dry-run probes
+    /// (such as upfront end-coverage checks) never pollute the real run's
+    /// provenance manifest.
+    pub(crate) fn without_provenance(&self) -> Self {
+        Self {
+            market_data_root: self.market_data_root.clone(),
+            fallback_market_data_root: self.fallback_market_data_root.clone(),
+            target_colo: self.target_colo.clone(),
+            provenance: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
     /// Snapshot the coalesced per-instrument source spans loaded by this reader.
     pub fn provenance(&self) -> BTreeMap<InstrumentId, Vec<ReplaySourceSpan>> {
         self.provenance
@@ -557,6 +569,7 @@ impl HistoricalMarketDataReader {
                 end_ns,
                 shift_ns,
                 self.target_colo.as_deref(),
+                require_end_coverage,
             )?;
             let mut combined = Vec::new();
             let mut local_active: Option<ReplaySourceKind> = None;
@@ -567,36 +580,31 @@ impl HistoricalMarketDataReader {
                     Some(cont) => cont.active_source,
                     None => local_active,
                 };
-                if let Some(prev) = prev_source
-                    && prev != span.source
+                let transitioning = prev_source.is_some_and(|prev| prev != span.source);
+                if transitioning
+                    && let Some(cont) = continuation.as_deref_mut()
                 {
-                    // Emit an empty BookSnapshot unseed marker at the transition
-                    // boundary and reset the incoming source so it seeds fresh.
-                    combined.push(MarketDataPacket::new(
-                        binance_book::snapshot_replay_direct(
-                            span.start_ns,
-                            instrument.clone(),
-                            &[],
-                            &[],
-                        ),
-                    ));
-                    if let Some(cont) = continuation.as_deref_mut() {
-                        match span.source {
-                            ReplaySourceKind::Primary => cont.reset_primary(),
-                            ReplaySourceKind::TardisFallback => cont.reset_fallback(),
-                        }
+                    match span.source {
+                        ReplaySourceKind::Primary => cont.reset_primary(),
+                        ReplaySourceKind::TardisFallback => cont.reset_fallback(),
                     }
                 }
                 let span_packets = match span.source {
-                    ReplaySourceKind::Primary => self.load_primary_packets_raw(
-                        instrument,
-                        span.start_ns,
-                        span.end_ns,
-                        require_end_coverage && is_last,
-                        continuation.as_deref_mut(),
-                        #[cfg(feature = "profiling")]
-                        profile.as_deref_mut(),
-                    )?,
+                    ReplaySourceKind::Primary => {
+                        let pkts = self.load_primary_packets_raw(
+                            instrument,
+                            span.start_ns,
+                            span.end_ns,
+                            require_end_coverage && is_last,
+                            continuation.as_deref_mut(),
+                            #[cfg(feature = "profiling")]
+                            profile.as_deref_mut(),
+                        )?;
+                        if let Some(cont) = continuation.as_deref_mut() {
+                            cont.initialized = true;
+                        }
+                        pkts
+                    }
                     ReplaySourceKind::TardisFallback => {
                         let dir = tardis_dir.as_deref().ok_or_else(|| {
                             anyhow!("internal error: missing tardis_dir for fallback span")
@@ -615,6 +623,9 @@ impl HistoricalMarketDataReader {
                             #[cfg(feature = "profiling")]
                             profile.as_deref_mut(),
                         )?;
+                        if let Some(cont) = continuation.as_deref_mut() {
+                            cont.fallback_mut().initialized = true;
+                        }
                         if span.shift_ns == 0 {
                             raw
                         } else {
@@ -623,6 +634,11 @@ impl HistoricalMarketDataReader {
                                 .collect()
                         }
                     }
+                };
+                let span_packets = if transitioning {
+                    fallback::fold_boundary_transition(instrument, span.start_ns, span_packets)
+                } else {
+                    span_packets
                 };
                 combined.extend(span_packets);
                 if let Some(cont) = continuation.as_deref_mut() {
@@ -644,7 +660,7 @@ impl HistoricalMarketDataReader {
                 profile.as_deref_mut(),
             )?;
             let primary_colo = self.target_colo.clone();
-            let capture_colo = if primary_colo.as_deref() == Some("trds") {
+            let recording_colo = if primary_colo.as_deref() == Some("trds") {
                 instrument
                     .as_str()
                     .split_once('.')
@@ -658,7 +674,7 @@ impl HistoricalMarketDataReader {
                 ReplaySourceSpan {
                     source: ReplaySourceKind::Primary,
                     colo: primary_colo,
-                    capture_colo,
+                    recording_colo,
                     start_ns,
                     end_ns,
                     shift_ns: 0,
@@ -1057,6 +1073,7 @@ impl HistoricalReplayRun {
             self.init_ns,
             self.end_ns,
             self.require_end_coverage,
+            true,
             #[cfg(feature = "profiling")]
             true,
         )
@@ -1072,14 +1089,14 @@ impl HistoricalReplayRun {
             // Only the last window checks that every feed's data reaches the
             // end, which would surface a short archive after the whole run.
             // Read that window once up front, the way a single-window replay
-            // checks before it starts, and drop what it loads. Its profile is
-            // dropped too: the run replays that window again, and counting
-            // both would report it twice.
+            // checks before it starts, and drop what it loads. Its profile and
+            // provenance are dropped too so they are not recorded before chunk 0.
             let last_window_start_ns = self.end_ns.saturating_sub(chunk_ns).max(self.init_ns);
             self.load_packet_stream_for_range(
                 last_window_start_ns,
                 self.end_ns,
                 true,
+                false,
                 #[cfg(feature = "profiling")]
                 false,
             )?;
@@ -1097,15 +1114,21 @@ impl HistoricalReplayRun {
         init_ns: Timestamp,
         end_ns: Timestamp,
         require_end_coverage: bool,
+        record_provenance: bool,
         #[cfg(feature = "profiling")] record_profile: bool,
     ) -> Result<HistoricalReplayPacketStream> {
         #[cfg(feature = "profiling")]
         let profiling_enabled = record_profile && self.profile.borrow().enabled();
+        let reader_for_range = if record_provenance {
+            self.reader.clone()
+        } else {
+            self.reader.without_provenance()
+        };
 
         let streams = thread::scope(|scope| {
             let mut handles = Vec::with_capacity(self.instruments.len());
             for instrument in &self.instruments {
-                let reader = self.reader.clone();
+                let reader = reader_for_range.clone();
                 let instrument = instrument.clone();
                 handles.push(scope.spawn(move || {
                     load_instrument_replay_stream(

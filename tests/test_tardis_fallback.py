@@ -145,6 +145,84 @@ class TardisFallbackTests(unittest.TestCase):
                     }
                 )
 
+    def test_prefetch_falls_back_on_missing_primary_manifest_and_errors_with_backfill_cmd(
+        self,
+    ) -> None:
+        import subprocess
+        from monte.signal_sampling.historical_research import HistoricalResearchClient
+
+        day_start = 1_796_083_200_000_000_000  # 2026-12-01T00:00:00Z
+        day_end = day_start + 900_000_000_000
+        with TemporaryDirectory() as tmp:
+            cfg = HistoricalResearchConfig(
+                colo="tok",
+                fallback_colos=("trds",),
+                market_data_root=Path(tmp) / "md" / "tok",
+                catalog_root=Path(tmp) / "cat" / "tok",
+                fallback_market_data_root=Path(tmp) / "md" / "trds",
+                fallback_catalog_root=Path(tmp) / "cat" / "trds",
+                remote="hetzner:bucket",
+            )
+            client = HistoricalResearchClient(cfg)
+
+            def missing_remote_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+                raise subprocess.CalledProcessError(1, argv, stderr="object not found")
+
+            # Both primary and trds remote manifests are missing -> must NOT crash
+            # with raw CalledProcessError; must raise FileNotFoundError with
+            # actionable tardis_backfill instructions.
+            with self.assertRaises(FileNotFoundError) as ctx:
+                client.prefetch(
+                    ["BINANCE.BTCUSDT"],
+                    start=day_start,
+                    end=day_end,
+                    execute=True,
+                    runner=missing_remote_runner,
+                )
+            msg = str(ctx.exception)
+            self.assertIn("scripts/market_data/backfill.py run", msg)
+            self.assertIn("--exchange tardis", msg)
+
+    def test_remote_research_client_forwards_fallback_and_provenance(self) -> None:
+        from monte.signal_sampling.historical_research import (
+            RemoteHistoricalResearchClient,
+            RemoteHistoricalResearchConfig,
+        )
+
+        cfg = RemoteHistoricalResearchConfig(
+            host="research.example",
+            colo="tok",
+            fallback_colos=("trds",),
+            market_data_root="/data/market_data/tok",
+            catalog_root="/data/monte-catalog/tok",
+            fallback_market_data_root="/data/market_data/trds",
+            fallback_catalog_root="/data/monte-catalog/trds",
+        )
+        client = RemoteHistoricalResearchClient(cfg)
+        prefetch_cmd = client._remote_prefetch_command(
+            instruments=["COINBASE.BTCUSD"],
+            start="2026-12-01T00:00:00Z",
+            end="2026-12-01T01:00:00Z",
+            channel="default",
+            refresh_manifest=False,
+        )
+        self.assertIn("--fallback-colo trds", prefetch_cmd)
+        self.assertIn("--fallback-market-data-root /data/market_data/trds", prefetch_cmd)
+
+        sampling_cmd = client._remote_signal_sampling_command(
+            "/tmp/spec.json", "/tmp/out.csv"
+        )
+        self.assertIn("MARKET_DATA_COLO=tok", sampling_cmd)
+        self.assertIn("MARKET_DATA_FALLBACK_ROOT=/data/market_data/trds", sampling_cmd)
+        self.assertIn("MARKET_DATA_PROVENANCE_PATH=/tmp/out.csv.source_manifest.json", sampling_cmd)
+
+        sim_cmd = client._remote_simulation_command(
+            "/tmp/run/simulation.json", "/tmp/run/summary.json"
+        )
+        self.assertIn("MARKET_DATA_COLO=tok", sim_cmd)
+        self.assertIn("MARKET_DATA_FALLBACK_ROOT=/data/market_data/trds", sim_cmd)
+        self.assertIn("MARKET_DATA_PROVENANCE_PATH=/tmp/run/source_manifest.json", sim_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

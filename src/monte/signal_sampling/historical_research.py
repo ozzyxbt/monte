@@ -31,6 +31,7 @@ from monte.market_data.colo import (
     require_colo,
 )
 from monte.market_data.fallback import (
+    allows_tardis_fallback,
     prefetch_tardis_gaps,
     validate_fallback_colos,
 )
@@ -200,22 +201,72 @@ class HistoricalResearchClient:
     ) -> list[FetchPlan]:
         """Fetch the day partitions `start` to `end` touch. With a segment
         window, fetch only the segments that overlap it, not whole days."""
-        plans = prefetch_market_data(
-            instruments=instruments,
-            start=start,
-            end=end,
-            market_data_root=self.config.market_data_root,
-            catalog_root=self.config.catalog_root,
-            store=self.config.object_store,
-            channel=channel,
-            execute=execute,
-            refresh_manifest=refresh_manifest,
-            rclone_bin=self.config.rclone_bin,
-            runner=runner,
-            segment_window_start=segment_window_start,
-            segment_window_end=segment_window_end,
-        )
         fallback_store = self.config.tardis_fallback_object_store
+        if fallback_store is not None:
+            eligible = [
+                inst
+                for inst in instruments
+                if allows_tardis_fallback(inst, target_colo=self.config.colo)
+            ]
+            non_eligible = [
+                inst
+                for inst in instruments
+                if not allows_tardis_fallback(inst, target_colo=self.config.colo)
+            ]
+            plans: list[FetchPlan] = []
+            if non_eligible:
+                plans.extend(
+                    prefetch_market_data(
+                        instruments=non_eligible,
+                        start=start,
+                        end=end,
+                        market_data_root=self.config.market_data_root,
+                        catalog_root=self.config.catalog_root,
+                        store=self.config.object_store,
+                        channel=channel,
+                        execute=execute,
+                        refresh_manifest=refresh_manifest,
+                        rclone_bin=self.config.rclone_bin,
+                        runner=runner,
+                        segment_window_start=segment_window_start,
+                        segment_window_end=segment_window_end,
+                    )
+                )
+            if eligible:
+                plans.extend(
+                    prefetch_market_data(
+                        instruments=eligible,
+                        start=start,
+                        end=end,
+                        market_data_root=self.config.market_data_root,
+                        catalog_root=self.config.catalog_root,
+                        store=self.config.object_store,
+                        channel=channel,
+                        execute=execute,
+                        refresh_manifest=refresh_manifest,
+                        rclone_bin=self.config.rclone_bin,
+                        runner=runner,
+                        segment_window_start=segment_window_start,
+                        segment_window_end=segment_window_end,
+                        ignore_missing_manifest=True,
+                    )
+                )
+        else:
+            plans = prefetch_market_data(
+                instruments=instruments,
+                start=start,
+                end=end,
+                market_data_root=self.config.market_data_root,
+                catalog_root=self.config.catalog_root,
+                store=self.config.object_store,
+                channel=channel,
+                execute=execute,
+                refresh_manifest=refresh_manifest,
+                rclone_bin=self.config.rclone_bin,
+                runner=runner,
+                segment_window_start=segment_window_start,
+                segment_window_end=segment_window_end,
+            )
         if (
             fallback_store is not None
             and self.config.fallback_market_data_root is not None
@@ -322,10 +373,28 @@ class RemoteHistoricalResearchConfig:
     signal_sampling_command: str = "target/release/signal_sampling"
     simulation_command: str = "target/release/strategy_simulation"
     python_bin: str = "python3"
+    fallback_colos: tuple[str, ...] = ()
+    fallback_market_data_root: str | Path | None = None
+    fallback_catalog_root: str | Path | None = None
 
     def __post_init__(self) -> None:
         _resolve_colo_roots(self)
         validate_service_user(self.service_user)
+        validated = validate_fallback_colos(self.colo, self.fallback_colos)
+        object.__setattr__(self, "fallback_colos", validated)
+        if "trds" in validated:
+            if self.fallback_market_data_root is None:
+                object.__setattr__(
+                    self,
+                    "fallback_market_data_root",
+                    colo_root(DEFAULT_MARKET_DATA_BASE, "trds"),
+                )
+            if self.fallback_catalog_root is None:
+                object.__setattr__(
+                    self,
+                    "fallback_catalog_root",
+                    colo_root(DEFAULT_CATALOG_BASE, "trds"),
+                )
 
     @classmethod
     def from_deployment_files(
@@ -334,6 +403,7 @@ class RemoteHistoricalResearchConfig:
         services_config_path: str | Path,
         *,
         colo: str,
+        fallback_colos: Sequence[str] = (),
     ) -> "RemoteHistoricalResearchConfig":
         """The host in ``host_config_path``, replaying ``colo``'s recordings
         under the services config's market data and catalog roots."""
@@ -345,6 +415,9 @@ class RemoteHistoricalResearchConfig:
             if raw_service_user is None
             else str(raw_service_user)
         )
+        validated_fallbacks = validate_fallback_colos(colo, fallback_colos)
+        md_base = services_config.get("market_data_root", DEFAULT_MARKET_DATA_BASE)
+        cat_base = services_config.get("catalog_root", DEFAULT_CATALOG_BASE)
         return cls(
             host=str(host_config["host"]),
             colo=colo,
@@ -359,15 +432,18 @@ class RemoteHistoricalResearchConfig:
                 host_config.get("repo_path")
                 or services_config.get("repo_path", "/srv/monte")
             ),
-            market_data_root=colo_root(
-                services_config.get("market_data_root", DEFAULT_MARKET_DATA_BASE), colo
-            ),
-            catalog_root=colo_root(
-                services_config.get("catalog_root", DEFAULT_CATALOG_BASE), colo
-            ),
+            market_data_root=colo_root(md_base, colo),
+            catalog_root=colo_root(cat_base, colo),
             remote=str(services_config.get("rclone_remote", "hetzner:your-bucket-name")),
             remote_rclone_config_path=str(
                 host_config.get("remote_rclone_config_path", "/etc/monte/rclone.conf")
+            ),
+            fallback_colos=validated_fallbacks,
+            fallback_market_data_root=(
+                colo_root(md_base, "trds") if "trds" in validated_fallbacks else None
+            ),
+            fallback_catalog_root=(
+                colo_root(cat_base, "trds") if "trds" in validated_fallbacks else None
             ),
         )
 
@@ -867,6 +943,12 @@ class RemoteHistoricalResearchClient:
         ]
         if refresh_manifest:
             args.append("--refresh-manifest")
+        for fc in self.config.fallback_colos:
+            args.extend(["--fallback-colo", fc])
+        if self.config.fallback_market_data_root is not None:
+            args.extend(["--fallback-market-data-root", str(self.config.fallback_market_data_root)])
+        if self.config.fallback_catalog_root is not None:
+            args.extend(["--fallback-catalog-root", str(self.config.fallback_catalog_root)])
         for instrument in instruments:
             args.extend(["--instrument", instrument])
 
@@ -876,10 +958,26 @@ class RemoteHistoricalResearchClient:
         )
         return prefix + " ".join(shlex.quote(str(arg)) for arg in args)
 
+    def _remote_replay_env_prefix(self, provenance_path: str | None = None) -> str:
+        parts = [f"MARKET_DATA_COLO={shlex.quote(self.config.colo)}"]
+        if self.config.fallback_market_data_root is not None:
+            parts.append(
+                f"MARKET_DATA_FALLBACK_ROOT={shlex.quote(str(self.config.fallback_market_data_root))}"
+            )
+        if provenance_path is not None:
+            parts.append(f"MARKET_DATA_PROVENANCE_PATH={shlex.quote(provenance_path)}")
+        parts.append(f"MARKET_DATA_ROOT={shlex.quote(str(self.config.market_data_root))}")
+        return " ".join(parts)
+
     def _remote_signal_sampling_command(self, remote_spec_path: str, remote_output_path: str | None = None) -> str:
         suffix = f" --output-path {shlex.quote(remote_output_path)}" if remote_output_path is not None else ""
+        prov_path = (
+            f"{remote_output_path}.source_manifest.json"
+            if remote_output_path is not None
+            else None
+        )
         return (
-            f"MARKET_DATA_ROOT={shlex.quote(str(self.config.market_data_root))} "
+            f"{self._remote_replay_env_prefix(prov_path)} "
             f"{self.config.signal_sampling_command} --spec {shlex.quote(remote_spec_path)}{suffix}"
         )
 
@@ -888,8 +986,9 @@ class RemoteHistoricalResearchClient:
         remote_spec_path: str,
         remote_summary_path: str,
     ) -> str:
+        prov_path = posixpath.join(posixpath.dirname(remote_summary_path), "source_manifest.json")
         return (
-            f"MARKET_DATA_ROOT={shlex.quote(str(self.config.market_data_root))} "
+            f"{self._remote_replay_env_prefix(prov_path)} "
             f"{self.config.simulation_command} "
             f"--config {shlex.quote(remote_spec_path)} "
             f"> {shlex.quote(remote_summary_path)}"
@@ -932,6 +1031,9 @@ def main(argv: list[str] | None = None) -> int:
                 catalog_root=args.catalog_root,
                 remote=args.remote,
                 rclone_bin=args.rclone_bin,
+                fallback_colos=tuple(args.fallback_colo or ()),
+                fallback_market_data_root=args.fallback_market_data_root,
+                fallback_catalog_root=args.fallback_catalog_root,
             )
         )
         plans = client.prefetch(
@@ -1341,6 +1443,14 @@ def _arg_parser() -> argparse.ArgumentParser:
     prefetch.add_argument("--catalog-root", required=True)
     prefetch.add_argument("--remote", required=True, help="rclone remote, e.g. hetzner:bucket")
     prefetch.add_argument("--colo", required=True, help="the colo whose recordings to fetch")
+    prefetch.add_argument(
+        "--fallback-colo",
+        action="append",
+        default=[],
+        help="ordered fallback colo for gap filling (e.g. trds)",
+    )
+    prefetch.add_argument("--fallback-market-data-root", default=None)
+    prefetch.add_argument("--fallback-catalog-root", default=None)
     prefetch.add_argument("--rclone-bin", default="rclone")
     prefetch.add_argument("--refresh-manifest", action="store_true")
     prefetch.add_argument("--execute", action="store_true")
