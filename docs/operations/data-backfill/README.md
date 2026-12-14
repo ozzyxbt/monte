@@ -100,8 +100,9 @@ command to inspect paths before `run`.
 - **Other on-chain venues**, such as KURU2, backfill by running their recorder
   with `END_BLOCK`.
 - **Live-only colos (`fal`/`tok`)** cannot be backfilled directly; for the 13
-  Tardis-covered crypto venues, backfill into `trds` and enable
-  `fallback_colos=["trds"]` for replay gap filling. See
+  Tardis-covered crypto venues, backfill into `trds` (and for the 11 venues with
+  a known Tardis recording colo — all except Crypto.com and KuCoin — enable
+  `fallback_colos=["trds"]` for replay gap filling). See
   [Live recording setup](../recorder-setup/README.md).
 
 ## Databento

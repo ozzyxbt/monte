@@ -335,10 +335,11 @@ class HistoricalResearchClient:
         env: dict[str, str | Path] = {
             "MARKET_DATA_ROOT": self.config.market_data_root,
             "MARKET_DATA_COLO": self.config.colo,
-            "MARKET_DATA_PROVENANCE_PATH": resolved_out.with_suffix(
-                f"{resolved_out.suffix}.source_manifest.json"
-            ),
         }
+        if "MARKET_DATA_PROVENANCE_PATH" not in os.environ:
+            env["MARKET_DATA_PROVENANCE_PATH"] = resolved_out.with_suffix(
+                f"{resolved_out.suffix}.source_manifest.json"
+            )
         if self.config.fallback_market_data_root is not None:
             env["MARKET_DATA_FALLBACK_ROOT"] = self.config.fallback_market_data_root
 
@@ -637,6 +638,18 @@ class RemoteHistoricalResearchClient:
                 shard_outputs,
                 output_path=local_output_path,
             )
+            if self.config.fallback_colos:
+                _merge_provenance_manifests(
+                    [
+                        shard_path.with_suffix(
+                            f"{shard_path.suffix}.source_manifest.json"
+                        )
+                        for shard_path, _, _ in shard_outputs
+                    ],
+                    output_path=local_output_path.with_suffix(
+                        f"{local_output_path.suffix}.source_manifest.json"
+                    ),
+                )
 
         print(
             f"remote sharded sampling wrote {rows_written} rows to {local_output_path}",
@@ -1530,6 +1543,56 @@ def _optional_command(value: Any) -> str | Path | Sequence[str | Path] | None:
     if isinstance(value, list):
         return [str(part) for part in value]
     return str(value)
+
+
+def _merge_provenance_manifests(
+    manifest_paths: Sequence[Path],
+    *,
+    output_path: Path,
+) -> bool:
+    """Merge per-shard replay provenance manifests into a single manifest file.
+
+    Returns True if at least one shard manifest existed and was written.
+    """
+    existing = [path for path in manifest_paths if path.exists()]
+    if not existing:
+        return False
+    by_instrument: dict[str, list[dict[str, Any]]] = {}
+    for path in existing:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            continue
+        for instrument, spans in data.items():
+            if not isinstance(spans, list):
+                continue
+            by_instrument.setdefault(str(instrument), []).extend(
+                span for span in spans if isinstance(span, dict)
+            )
+
+    merged: dict[str, list[dict[str, Any]]] = {}
+    for instrument, spans in sorted(by_instrument.items()):
+        spans.sort(key=lambda s: (int(s.get("start_ns", 0)), int(s.get("end_ns", 0))))
+        coalesced: list[dict[str, Any]] = []
+        for span in spans:
+            if (
+                coalesced
+                and coalesced[-1].get("source") == span.get("source")
+                and coalesced[-1].get("colo") == span.get("colo")
+                and coalesced[-1].get("recording_colo") == span.get("recording_colo")
+                and coalesced[-1].get("shift_ns") == span.get("shift_ns")
+                and int(span.get("start_ns", 0)) <= int(coalesced[-1].get("end_ns", 0))
+            ):
+                coalesced[-1]["end_ns"] = max(
+                    int(coalesced[-1].get("end_ns", 0)),
+                    int(span.get("end_ns", 0)),
+                )
+            else:
+                coalesced.append(dict(span))
+        merged[instrument] = coalesced
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    return True
 
 
 if __name__ == "__main__":

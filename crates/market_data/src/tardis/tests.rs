@@ -897,11 +897,16 @@ async fn primary_to_tardis_to_primary_splice_preserves_monotonicity_book_and_pro
             if let MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snap)) =
                 &update.payload
             {
-                if packet.timestamp() == t60 as u64 && !snap.bids.is_empty() {
+                assert!(
+                    !snap.bids.is_empty() && !snap.asks.is_empty(),
+                    "unexpected empty-book snapshot flash at ts={}",
+                    packet.timestamp()
+                );
+                if packet.timestamp() == t60 as u64 {
                     assert_eq!(snap.bids[0].price, 102.0);
                     saw_t60_seeded = true;
                 }
-                if packet.timestamp() >= t120 as u64 && !snap.bids.is_empty() && snap.bids[0].price == 104.0 {
+                if packet.timestamp() >= t120 as u64 && snap.bids[0].price == 104.0 {
                     saw_t120_primary = true;
                 }
             }
@@ -942,6 +947,145 @@ async fn primary_to_tardis_to_primary_splice_preserves_monotonicity_book_and_pro
     );
 }
 
+#[tokio::test]
+async fn mid_day_seed_snapshot_precedes_future_full_snapshot() {
+    let tmp = TempDir::new("mid-day-full-snap");
+    let datasets_root = tmp.0.join("datasets");
+    let market_data_root = tmp.0.join("market_data");
 
+    // 2026-12-01 00:00:00 UTC.
+    // Pre-window snapshot at +1s (bid=100.0), write window [10s, 30s),
+    // first in-window L2 batch is a FULL snapshot (is_snapshot=true) at +15s (bid=200.0).
+    let day_start_us: i64 = 1_796_083_200_000_000;
+    let write_start_ns: i64 = (day_start_us + 10_000_000) * 1_000;
+    let write_end_ns: i64 = (day_start_us + 30_000_000) * 1_000;
 
+    let l2_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n\
+         binance,BTCUSDT,{t0},{t0},true,bid,100.0,5.0\n\
+         binance,BTCUSDT,{t0},{t0},true,ask,101.0,4.0\n\
+         binance,BTCUSDT,{t15},{t15},true,bid,200.0,8.0\n\
+         binance,BTCUSDT,{t15},{t15},true,ask,201.0,7.0\n",
+        t0 = day_start_us + 1_000_000,
+        t15 = day_start_us + 15_000_000,
+    );
+    write_gz(
+        &datasets_root.join("binance/incremental_book_L2/2026/12/01/BTCUSDT.csv.gz"),
+        &l2_csv,
+    );
 
+    let def = MarketDefinition {
+        schema_version: DEFINITION_SCHEMA_VERSION,
+        instrument: "BINANCE.BTCUSDT".to_owned(),
+        tardis_exchange: TardisExchange::Binance,
+        tardis_symbol: "BTCUSDT".to_owned(),
+        kind: MarketKind::Spot,
+        base: Some("BTC".to_owned()),
+        quote: Some("USDT".to_owned()),
+    };
+    let config = BackfillConfig::for_definition(
+        market_data_root.join("tardis"),
+        format!("file://{}", datasets_root.display()),
+        write_start_ns,
+        write_end_ns,
+        Some(Duration::from_secs(900)),
+        def,
+        false,
+        false,
+    )
+    .unwrap();
+    run_backfill(config).await.unwrap();
+
+    let reader = HistoricalMarketDataReader::new(Some(market_data_root)).unwrap();
+    let packets = reader
+        .load_packets(
+            &InstrumentId::new("BINANCE.BTCUSDT"),
+            write_start_ns as u64,
+            write_end_ns as u64,
+        )
+        .unwrap();
+
+    let snaps: Vec<_> = packets
+        .iter()
+        .flat_map(|p| p.updates())
+        .filter_map(|u| match &u.payload {
+            MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(s)) => {
+                Some((u.timestamp(), s.bids[0].price))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        snaps.len() >= 2,
+        "expected seed snapshot at write_start_ns and full snapshot at +15s, got {snaps:?}"
+    );
+    assert_eq!(snaps[0], (write_start_ns as u64, 100.0));
+    assert_eq!(snaps[1], (((day_start_us + 15_000_000) * 1_000) as u64, 200.0));
+}
+
+#[tokio::test]
+async fn flush_trailing_snapshots_opens_final_partial_segment() {
+    let tmp = TempDir::new("trailing-partial-seg");
+    let datasets_root = tmp.0.join("datasets");
+    let market_data_root = tmp.0.join("market_data");
+
+    // 60s segments, write window [0s, 70s), last event at +20s so next_snapshot_ns = 80s >= 70s.
+    // flush_trailing_snapshots must still open the [60s, 70s) trailing partial segment.
+    let day_start_us: i64 = 1_796_083_200_000_000;
+    let write_start_ns: i64 = day_start_us * 1_000;
+    let write_end_ns: i64 = (day_start_us + 70_000_000) * 1_000;
+
+    let l2_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n\
+         binance,BTCUSDT,{t20},{t20},true,bid,100.0,5.0\n\
+         binance,BTCUSDT,{t20},{t20},true,ask,101.0,4.0\n",
+        t20 = day_start_us + 20_000_000,
+    );
+    write_gz(
+        &datasets_root.join("binance/incremental_book_L2/2026/12/01/BTCUSDT.csv.gz"),
+        &l2_csv,
+    );
+
+    let def = MarketDefinition {
+        schema_version: DEFINITION_SCHEMA_VERSION,
+        instrument: "BINANCE.BTCUSDT".to_owned(),
+        tardis_exchange: TardisExchange::Binance,
+        tardis_symbol: "BTCUSDT".to_owned(),
+        kind: MarketKind::Spot,
+        base: Some("BTC".to_owned()),
+        quote: Some("USDT".to_owned()),
+    };
+    let config = BackfillConfig::for_definition(
+        market_data_root.join("tardis"),
+        format!("file://{}", datasets_root.display()),
+        write_start_ns,
+        write_end_ns,
+        Some(Duration::from_secs(60)),
+        def,
+        false,
+        false,
+    )
+    .unwrap();
+    run_backfill(config).await.unwrap();
+
+    let reader = HistoricalMarketDataReader::new(Some(market_data_root)).unwrap();
+    let instrument = InstrumentId::new("BINANCE.BTCUSDT");
+    let run = crate::replay::HistoricalReplayRun::new(
+        reader,
+        [instrument],
+        write_start_ns as u64,
+        write_end_ns as u64,
+    )
+    .unwrap()
+    .with_end_coverage_required();
+    let mut stream = run
+        .load_continuous_packet_stream(30_000_000_000)
+        .expect("trailing partial segment must satisfy end coverage");
+    let packets: Vec<_> = stream.by_ref().collect();
+    stream.take_error().unwrap();
+    let t60 = ((day_start_us + 60_000_000) * 1_000) as u64;
+    assert!(
+        packets.iter().any(|p| p.timestamp() == t60),
+        "expected trailing segment snapshot at t60"
+    );
+}

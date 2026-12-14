@@ -538,7 +538,10 @@ pub fn resolve_market(
                      inverse perpetuals (*USDM) are not supported"
                 )
             })?;
-            let (base, quote) = (base.to_owned(), quote.to_owned());
+            let (base, quote) = (
+                crate::kucoin::canonical_base(base).to_owned(),
+                quote.to_owned(),
+            );
             let id =
                 crate::kucoin::instrument_id(crate::kucoin::Category::Perp, &base, &quote)?;
             Ok(MarketDefinition {

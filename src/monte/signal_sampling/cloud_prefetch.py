@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Any, Callable
@@ -273,16 +274,29 @@ def _segment_action_overlaps_window(
 
 
 def _is_missing_remote_manifest_error(exc: Exception) -> bool:
-    if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (3, 4):
-        return True
-    parts = [str(exc)]
-    stderr = getattr(exc, "stderr", None)
-    if isinstance(stderr, str):
-        parts.append(stderr)
-    stdout = getattr(exc, "stdout", None)
-    if isinstance(stdout, str):
-        parts.append(stdout)
-    text = " ".join(parts).lower()
+    if isinstance(exc, subprocess.CalledProcessError):
+        if exc.returncode in (3, 4):
+            return True
+        parts = [
+            part
+            for part in (getattr(exc, "stderr", None), getattr(exc, "stdout", None))
+            if isinstance(part, str) and part
+        ]
+        text = " ".join(parts).lower()
+    else:
+        message = str(exc)
+        rc_match = re.search(r"(?m)^returncode:\s*(\d+)\s*$", message)
+        if rc_match is not None and int(rc_match.group(1)) in (3, 4):
+            return True
+        # For run_labelled RuntimeError, exclude the `command:` line so paths or
+        # ports containing "404" never mask auth/network failures.
+        if "\nstdout:\n" in message:
+            text = message.split("\nstdout:\n", 1)[1].lower()
+        elif "\nstderr:\n" in message:
+            text = message.split("\nstderr:\n", 1)[1].lower()
+        else:
+            text = message.lower()
+
     if "didn't find section" in text or "failed to create file system" in text:
         return False
     return any(
@@ -291,9 +305,10 @@ def _is_missing_remote_manifest_error(exc: Exception) -> bool:
             "object not found",
             "directory not found",
             "doesn't exist",
-            "not found",
             "nosuchkey",
-            "404",
+            "status code: 404",
+            "404 not found",
+            "http 404",
         )
     )
 

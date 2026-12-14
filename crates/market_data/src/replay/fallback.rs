@@ -206,6 +206,7 @@ pub(crate) fn fold_boundary_transition(
     packets: Vec<MarketDataPacket>,
 ) -> Vec<MarketDataPacket> {
     let mut book = LocalBook::default();
+    let mut saw_pre_boundary_book = false;
     let mut post = Vec::with_capacity(packets.len() + 1);
     for packet in packets {
         if packet.timestamp() < boundary_ns {
@@ -229,6 +230,7 @@ pub(crate) fn fold_boundary_transition(
                             })
                             .collect();
                         book.reset(&bids, &asks);
+                        saw_pre_boundary_book = true;
                     }
                     MarketDataUpdatePayload::Level(LevelUpdate::BookUpdate(u)) => {
                         book.apply(&[LevelChange {
@@ -236,6 +238,7 @@ pub(crate) fn fold_boundary_transition(
                             price: u.price,
                             size: u.qty_after,
                         }]);
+                        saw_pre_boundary_book = true;
                     }
                     MarketDataUpdatePayload::Level(LevelUpdate::MultiLevelBookUpdate(multi)) => {
                         let changes: Vec<LevelChange> = multi
@@ -248,6 +251,7 @@ pub(crate) fn fold_boundary_transition(
                             })
                             .collect();
                         book.apply(&changes);
+                        saw_pre_boundary_book = true;
                     }
                     _ => {}
                 }
@@ -266,7 +270,7 @@ pub(crate) fn fold_boundary_transition(
                 )
             })
     });
-    if starts_with_boundary_snapshot {
+    if !saw_pre_boundary_book || starts_with_boundary_snapshot {
         return post;
     }
 
@@ -351,7 +355,7 @@ pub(crate) fn find_primary_market_dir(
         "GATE" => &["gate/spot/events", "gate/perp/events"],
         "HYPERLIQUID" => &["hyperliquid/events"],
         "KRAKEN" => &["kraken/events"],
-        "LIGHTER" => &["lighter/perp/events"],
+        "LIGHTER" => &["lighter/perp/events", "lighter/spot/events"],
         "OKX" => &["okx/spot/events", "okx/swap/events"],
         "POLYMARKET" => &["polymarket/events"],
         "UPBIT" => &["upbit/events"],

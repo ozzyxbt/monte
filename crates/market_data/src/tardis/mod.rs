@@ -1,7 +1,7 @@
 //! Tardis.dev historical market data backfill.
 //!
-//! Backfills Binance, Bybit, OKX, and Hyperliquid (spot and perps) from
-//! Tardis's downloadable CSV datasets (`incremental_book_L2`, `trades`,
+//! Backfills all 13 supported crypto venues (19 [`monte_venues::tardis::TardisExchange`]
+//! feeds) from Tardis's downloadable CSV datasets (`incremental_book_L2`, `trades`,
 //! `book_ticker`) into UTC-aligned 15-minute Avro segments under
 //! `{MARKET_DATA_ROOT}/tardis/<tardis_exchange>/events/<tardis_symbol>/YYYY/MM/DD/`.
 

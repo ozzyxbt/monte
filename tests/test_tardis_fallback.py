@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -222,6 +223,203 @@ class TardisFallbackTests(unittest.TestCase):
         self.assertIn("MARKET_DATA_COLO=tok", sim_cmd)
         self.assertIn("MARKET_DATA_FALLBACK_ROOT=/data/market_data/trds", sim_cmd)
         self.assertIn("MARKET_DATA_PROVENANCE_PATH=/tmp/run/source_manifest.json", sim_cmd)
+
+    def test_is_missing_remote_manifest_error_specificity(self) -> None:
+        from monte.signal_sampling.cloud_prefetch import _is_missing_remote_manifest_error
+
+        # CalledProcessError exit codes 3/4 -> missing
+        self.assertTrue(
+            _is_missing_remote_manifest_error(
+                subprocess.CalledProcessError(3, ["rclone", "copyto"], stderr="")
+            )
+        )
+        self.assertTrue(
+            _is_missing_remote_manifest_error(
+                subprocess.CalledProcessError(4, ["rclone", "copyto"], stderr="")
+            )
+        )
+        # run_labelled RuntimeError with returncode 3 or 4 -> missing
+        self.assertTrue(
+            _is_missing_remote_manifest_error(
+                RuntimeError(
+                    "rclone failed\nreturncode: 3\ncommand: rclone copyto a b\nstdout:\n\nstderr:\n"
+                )
+            )
+        )
+        # Path containing "404" in command line on a 403/auth error -> NOT missing
+        self.assertFalse(
+            _is_missing_remote_manifest_error(
+                RuntimeError(
+                    "rclone failed\nreturncode: 1\n"
+                    "command: rclone copyto http://127.0.0.1:4040/bucket/manifest.json /tmp/404/m.json\n"
+                    "stdout:\n\nstderr:\n403 Forbidden: AccessDenied"
+                )
+            )
+        )
+        # Config error -> NOT missing
+        self.assertFalse(
+            _is_missing_remote_manifest_error(
+                RuntimeError(
+                    "rclone failed\nreturncode: 1\ncommand: rclone copyto a b\n"
+                    "stdout:\n\nstderr:\ndidn't find section in config file"
+                )
+            )
+        )
+
+    def test_prefetch_refresh_manifest_keeps_local_manifest_on_missing_remote(self) -> None:
+        from monte.signal_sampling.cloud_prefetch import prefetch_market_data
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog_root = root / "catalog"
+            market_root = root / "market"
+            manifest_path = (
+                catalog_root
+                / "BINANCE"
+                / "BTCUSDT"
+                / "default"
+                / "2026-12-01"
+                / "manifest.json"
+            )
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "segments": [
+                            {
+                                "path": "binance/spot/events/BTCUSDT/2026/12/01/1796083200000000000_1796084100000000000.avro",
+                                "size_bytes": 123,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append(list(argv))
+                if any("manifest.json" in part for part in argv):
+                    raise subprocess.CalledProcessError(
+                        3, argv, stderr="ERROR : object not found"
+                    )
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            from monte.market_data.sync import ObjectStore
+
+            prefetch_market_data(
+                instruments=["BINANCE.BTCUSDT"],
+                start="2026-12-01T00:00:00Z",
+                end="2026-12-01T00:15:00Z",
+                market_data_root=market_root,
+                catalog_root=catalog_root,
+                store=ObjectStore.for_colo("hetzner:bucket", "tok"),
+                refresh_manifest=True,
+                execute=True,
+                ignore_missing_manifest=True,
+                runner=fake_runner,
+            )
+            # Must have attempted manifest refresh AND still proceeded to download the segment.
+            self.assertTrue(any("manifest.json" in " ".join(c) for c in seen_cmds))
+            self.assertTrue(any(".avro" in " ".join(c) for c in seen_cmds))
+
+    def test_merge_provenance_manifests_and_extract_optional_archive_file(self) -> None:
+        import tarfile
+        from monte.signal_sampling.historical_research import (
+            _extract_optional_archive_file,
+            _merge_provenance_manifests,
+        )
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            m1 = root / "shard-0000.csv.source_manifest.json"
+            m2 = root / "shard-0001.csv.source_manifest.json"
+            m1.write_text(
+                json.dumps(
+                    {
+                        "BINANCE.BTCUSDT": [
+                            {
+                                "source": "primary",
+                                "colo": "tok",
+                                "recording_colo": "tok",
+                                "start_ns": 100,
+                                "end_ns": 200,
+                                "shift_ns": 0,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            m2.write_text(
+                json.dumps(
+                    {
+                        "BINANCE.BTCUSDT": [
+                            {
+                                "source": "primary",
+                                "colo": "tok",
+                                "recording_colo": "tok",
+                                "start_ns": 200,
+                                "end_ns": 300,
+                                "shift_ns": 0,
+                            },
+                            {
+                                "source": "tardis_fallback",
+                                "colo": "trds",
+                                "recording_colo": "tok",
+                                "start_ns": 300,
+                                "end_ns": 400,
+                                "shift_ns": 0,
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            merged_path = root / "out.csv.source_manifest.json"
+            self.assertTrue(_merge_provenance_manifests([m1, m2], output_path=merged_path))
+            merged = json.loads(merged_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                merged["BINANCE.BTCUSDT"],
+                [
+                    {
+                        "source": "primary",
+                        "colo": "tok",
+                        "recording_colo": "tok",
+                        "start_ns": 100,
+                        "end_ns": 300,
+                        "shift_ns": 0,
+                    },
+                    {
+                        "source": "tardis_fallback",
+                        "colo": "trds",
+                        "recording_colo": "tok",
+                        "start_ns": 300,
+                        "end_ns": 400,
+                        "shift_ns": 0,
+                    },
+                ],
+            )
+
+            # Optional archive extraction succeeds whether source_manifest.json is present or absent.
+            src_manifest = root / "source_manifest.json"
+            src_manifest.write_text('{"BINANCE.BTCUSDT": []}', encoding="utf-8")
+            tar_with = root / "with.tar.gz"
+            with tarfile.open(tar_with, "w:gz") as tf:
+                tf.add(src_manifest, arcname="source_manifest.json")
+            out_with = root / "extracted_manifest.json"
+            with tarfile.open(tar_with, "r:gz") as tf:
+                _extract_optional_archive_file(tf, "source_manifest.json", out_with)
+            self.assertEqual(out_with.read_text(encoding="utf-8"), '{"BINANCE.BTCUSDT": []}')
+
+            tar_without = root / "without.tar.gz"
+            with tarfile.open(tar_without, "w:gz") as tf:
+                pass
+            out_without = root / "missing_manifest.json"
+            with tarfile.open(tar_without, "r:gz") as tf:
+                _extract_optional_archive_file(tf, "source_manifest.json", out_without)
+            self.assertFalse(out_without.exists())
 
 
 if __name__ == "__main__":
