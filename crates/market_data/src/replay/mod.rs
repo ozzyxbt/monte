@@ -95,7 +95,9 @@ use tardis::TardisHistoricalSource;
 use travix::TravixHistoricalSource;
 use upbit::UpbitHistoricalSource;
 pub use fallback::{
-    ReplaySourceKind, ReplaySourceSpan, TOKYO_TARDIS_FALLBACK_VENUES, allows_tardis_fallback,
+    KNOWN_COLOS, ReplaySourceKind, ReplaySourceSpan, TOKYO_TARDIS_FALLBACK_VENUES,
+    allows_tardis_fallback, get_latency_between_ms, get_latency_between_ns,
+    get_tardis_colo_for_exchange, shift_packet_timestamps, tardis_shift_ns_for_instrument,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -135,6 +137,7 @@ pub const CONTINUOUS_REPLAY_WINDOW_NS: Timestamp = 60 * 1_000_000_000;
 pub struct HistoricalMarketDataReader {
     market_data_root: PathBuf,
     fallback_market_data_root: Option<PathBuf>,
+    target_colo: Option<String>,
     provenance: Arc<Mutex<BTreeMap<InstrumentId, Vec<ReplaySourceSpan>>>>,
 }
 
@@ -465,17 +468,28 @@ impl HistoricalMarketDataReader {
         let fallback_market_data_root = env_var_any(&["MARKET_DATA_FALLBACK_ROOT"])
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from);
+        let target_colo = env_var_any(&["MARKET_DATA_COLO"]).filter(|v| !v.trim().is_empty());
         Ok(Self {
             market_data_root,
             fallback_market_data_root,
+            target_colo,
             provenance: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
     /// Configure an optional fallback archive root (typically `trds`) for
-    /// Tier B per-segment gap filling on Tokyo-native venues.
+    /// Tier B per-segment gap filling.
     pub fn with_fallback_market_data_root(mut self, root: Option<PathBuf>) -> Self {
         self.fallback_market_data_root = root;
+        self
+    }
+
+    /// Configure the target colo whose local capture clock this replay
+    /// simulates (e.g. `"tok"` or `"fal"`). When set alongside a fallback root,
+    /// cross-region Tardis archives are shifted by
+    /// `get_latency_between_ns(tardis_colo, target_colo)`.
+    pub fn with_target_colo(mut self, colo: Option<String>) -> Self {
+        self.target_colo = colo;
         self
     }
 
@@ -513,6 +527,15 @@ impl HistoricalMarketDataReader {
         )
     }
 
+    fn fallback_shift_ns(&self, instrument: &InstrumentId) -> Option<i64> {
+        self.fallback_market_data_root.as_deref()?;
+        match self.target_colo.as_deref() {
+            Some(target_colo) => fallback::tardis_shift_ns_for_instrument(instrument, target_colo),
+            // When target_colo is unset, allow only zero-shift Tokyo venues.
+            None => fallback::allows_tardis_fallback(instrument).then_some(0),
+        }
+    }
+
     fn load_packets_with_profile(
         &self,
         instrument: &InstrumentId,
@@ -522,15 +545,17 @@ impl HistoricalMarketDataReader {
         mut continuation: Option<&mut ReplayContinuation>,
         #[cfg(feature = "profiling")] mut profile: Option<&mut HistoricalReplayProfile>,
     ) -> Result<Vec<MarketDataPacket>> {
-        let packets = if let Some(fallback_root) = self.fallback_market_data_root.as_deref()
-            && fallback::allows_tardis_fallback(instrument)
-        {
+        let packets = if let (Some(fallback_root), Some(shift_ns)) = (
+            self.fallback_market_data_root.as_deref(),
+            self.fallback_shift_ns(instrument),
+        ) {
             let (spans, tardis_dir) = fallback::plan_replay_spans(
                 &self.market_data_root,
                 fallback_root,
                 instrument,
                 start_ns,
                 end_ns,
+                shift_ns,
             )?;
             let mut combined = Vec::new();
             let mut local_active: Option<ReplaySourceKind> = None;
@@ -575,16 +600,27 @@ impl HistoricalMarketDataReader {
                         let dir = tardis_dir.as_deref().ok_or_else(|| {
                             anyhow!("internal error: missing tardis_dir for fallback span")
                         })?;
-                        TardisHistoricalSource.load_packets(
+                        let tardis_start =
+                            (span.start_ns as i128 - span.shift_ns as i128).max(0) as Timestamp;
+                        let tardis_end =
+                            (span.end_ns as i128 - span.shift_ns as i128).max(0) as Timestamp;
+                        let raw = TardisHistoricalSource.load_packets(
                             dir,
                             instrument,
-                            span.start_ns,
-                            span.end_ns,
+                            tardis_start,
+                            tardis_end,
                             require_end_coverage && is_last,
                             continuation.as_deref_mut().map(ReplayContinuation::fallback_mut),
                             #[cfg(feature = "profiling")]
                             profile.as_deref_mut(),
-                        )?
+                        )?;
+                        if span.shift_ns == 0 {
+                            raw
+                        } else {
+                            raw.into_iter()
+                                .map(|pkt| fallback::shift_packet_timestamps(pkt, span.shift_ns))
+                                .collect()
+                        }
                     }
                 };
                 combined.extend(span_packets);
@@ -612,6 +648,7 @@ impl HistoricalMarketDataReader {
                     source: ReplaySourceKind::Primary,
                     start_ns,
                     end_ns,
+                    shift_ns: 0,
                 },
             );
             packets

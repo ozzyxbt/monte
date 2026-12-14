@@ -1,4 +1,4 @@
-"""Tier B per-segment Tardis fallback helpers for research prefetch and validation."""
+"""Tier B per-segment Tardis fallback and colo-to-colo latency shifting helpers."""
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -23,11 +23,89 @@ TOKYO_TARDIS_FALLBACK_VENUES: frozenset[str] = frozenset(
     }
 )
 
+KNOWN_COLOS: frozenset[str] = frozenset({"tok", "fal", "nova", "lon"})
+
+_TARDIS_EXCHANGE_COLOS: dict[str, str] = {
+    "binance": "tok",
+    "binance-futures": "tok",
+    "bitget": "tok",
+    "bitget-futures": "tok",
+    "bybit": "tok",
+    "bybit-spot": "tok",
+    "gate": "tok",
+    "gate-io": "tok",
+    "gate-io-futures": "tok",
+    "hyperliquid": "tok",
+    "lighter": "tok",
+    "okx": "tok",
+    "okex": "tok",
+    "okex-swap": "tok",
+    "upbit": "tok",
+    "coinbase": "nova",
+    "kraken": "lon",
+    "polymarket": "lon",
+}
+
+_COLO_LATENCY_MS: dict[tuple[str, str], int] = {
+    ("fal", "lon"): 12,
+    ("fal", "nova"): 45,
+    ("fal", "tok"): 118,
+    ("lon", "nova"): 36,
+    ("lon", "tok"): 112,
+    ("nova", "tok"): 106,
+}
+
 PRIMARY_ROTATION_TOLERANCE_NS = 5 * 1_000_000_000
 MIN_EDGE_FALLBACK_GAP_NS = 1_000_000_000
 DAY_NS = 24 * 60 * 60 * 1_000_000_000
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess[str]]
+
+
+def get_tardis_colo_for_exchange(exchange: str) -> str | None:
+    """Return the physical capture colo where Tardis records `exchange`, or `None`.
+
+    Accepts either a Tardis exchange ID (e.g. ``"coinbase"``, ``"binance-futures"``)
+    or a canonical ``monte`` venue name (e.g. ``"COINBASE"``, ``"BINANCE"``).
+    """
+    return _TARDIS_EXCHANGE_COLOS.get(exchange.strip().lower())
+
+
+def get_latency_between(colo0: str, colo1: str) -> int | None:
+    """Symmetric one-way network propagation latency in milliseconds between two colos.
+
+    Returns ``0`` when ``colo0 == colo1`` (for any known colo), or ``None`` if
+    either colo is unknown.
+    """
+    a = colo0.strip().lower()
+    b = colo1.strip().lower()
+    if a not in KNOWN_COLOS or b not in KNOWN_COLOS:
+        return None
+    if a == b:
+        return 0
+    pair = (a, b) if a < b else (b, a)
+    return _COLO_LATENCY_MS.get(pair)
+
+
+def get_latency_between_ns(colo0: str, colo1: str) -> int | None:
+    """Symmetric one-way network propagation latency in nanoseconds between two colos."""
+    ms = get_latency_between(colo0, colo1)
+    return None if ms is None else ms * 1_000_000
+
+
+def get_tardis_shift_ns(instrument: str, target_colo: str) -> int | None:
+    """Receive-timestamp shift (ns) to simulate `target_colo` capture from `trds`.
+
+    Returns ``None`` if the instrument's venue has no known Tardis capture colo
+    or `target_colo` is unknown.
+    """
+    if "." not in instrument:
+        return None
+    venue = instrument.split(".", 1)[0]
+    tardis_colo = get_tardis_colo_for_exchange(venue)
+    if tardis_colo is None:
+        return None
+    return get_latency_between_ns(tardis_colo, target_colo)
 
 
 def validate_fallback_colos(
@@ -36,8 +114,9 @@ def validate_fallback_colos(
 ) -> tuple[str, ...]:
     """Validate ordered fallback colos against primary `colo`.
 
-    Currently only ``trds`` is supported, and only when primary ``colo`` is
-    ``"tok"`` (so Tardis's Tokyo collectors match live Tokyo capture latency).
+    Currently only ``trds`` is supported, and primary ``colo`` must be a known
+    colo in the latency matrix so cross-region Tardis data can be shifted
+    accurately.
     """
     if not fallback_colos:
         return ()
@@ -48,17 +127,23 @@ def validate_fallback_colos(
             continue
         if fc != "trds":
             raise ValueError(f"unsupported fallback colo {fc!r}; only 'trds' is supported")
-        if colo != "tok":
+        if colo.strip().lower() not in KNOWN_COLOS:
             raise ValueError(
-                f"fallback colo 'trds' is only allowed when primary colo is 'tok' (got {colo!r})"
+                f"fallback colo 'trds' requires a known primary colo in {sorted(KNOWN_COLOS)} (got {colo!r})"
             )
         if fc not in seen:
             seen.append(fc)
     return tuple(seen)
 
 
-def allows_tardis_fallback(instrument: str) -> bool:
-    """True when `instrument`'s venue is a Tokyo-native venue eligible for `trds` fallback."""
+def allows_tardis_fallback(instrument: str, target_colo: str | None = None) -> bool:
+    """True when `instrument` is eligible for `trds` fallback.
+
+    When `target_colo` is omitted, checks zero-shift Tokyo-native eligibility.
+    When `target_colo` is given, returns True whenever `get_tardis_shift_ns` is defined.
+    """
+    if target_colo is not None:
+        return get_tardis_shift_ns(instrument, target_colo) is not None
     if "." not in instrument:
         return False
     venue = instrument.split(".", 1)[0].upper()
@@ -176,6 +261,7 @@ def prefetch_tardis_gaps(
     instruments: Sequence[str],
     start_ns: int,
     end_ns: int,
+    primary_colo: str,
     primary_catalog_root: str | Path,
     fallback_market_data_root: str | Path,
     fallback_catalog_root: str | Path,
@@ -186,8 +272,10 @@ def prefetch_tardis_gaps(
     rclone_bin: str = "rclone",
     runner: Runner | None = None,
 ) -> tuple[list[FetchPlan], list[str]]:
-    """Prefetch `trds` segments only for uncovered primary gaps on Tokyo-native venues.
+    """Prefetch `trds` segments only for uncovered primary gaps on supported venues.
 
+    Queries `trds` at `[gap_start - shift_ns, gap_end - shift_ns)` so the
+    downloaded segments cover the shifted target-colo window.
     Returns `(plans, missing_messages)` where `missing_messages` lists actionable
     archive-only backfill instructions for any gap that `trds` also does not cover.
     """
@@ -196,7 +284,8 @@ def prefetch_tardis_gaps(
     plans: list[FetchPlan] = []
     missing_messages: list[str] = []
     for instrument in instruments:
-        if not allows_tardis_fallback(instrument):
+        shift_ns = get_tardis_shift_ns(instrument, primary_colo)
+        if shift_ns is None:
             continue
         gaps = find_catalog_gaps(
             primary_catalog_root,
@@ -206,10 +295,12 @@ def prefetch_tardis_gaps(
             channel=channel,
         )
         for gap_start, gap_end in gaps:
+            tardis_start = max(0, gap_start - shift_ns)
+            tardis_end = max(0, gap_end - shift_ns)
             gap_plans = prefetch_market_data(
                 instruments=[instrument],
-                start=gap_start,
-                end=gap_end,
+                start=tardis_start,
+                end=tardis_end,
                 market_data_root=fallback_market_data_root,
                 catalog_root=fallback_catalog_root,
                 store=fallback_store,
@@ -218,16 +309,16 @@ def prefetch_tardis_gaps(
                 refresh_manifest=refresh_manifest,
                 rclone_bin=rclone_bin,
                 runner=runner,
-                segment_window_start=gap_start,
-                segment_window_end=gap_end,
+                segment_window_start=tardis_start,
+                segment_window_end=tardis_end,
             )
             plans.extend(gap_plans)
             if execute:
                 remaining = find_catalog_gaps(
                     fallback_catalog_root,
                     instrument,
-                    gap_start,
-                    gap_end,
+                    tardis_start,
+                    tardis_end,
                     channel=channel,
                 )
                 for rem_start, rem_end in remaining:

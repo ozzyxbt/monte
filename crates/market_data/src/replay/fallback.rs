@@ -1,9 +1,13 @@
-//! Per-segment (`Tier B`) Tardis fallback planning and provenance tracking.
+//! Per-segment (`Tier B`) Tardis fallback planning, colo-to-colo latency
+//! shifting, and provenance tracking.
 //!
-//! When a primary `tok` archive has missing segments (or no archive at all) for
-//! a Tokyo-native venue, [`plan_replay_spans`] splits `[start_ns, end_ns)` into
-//! contiguous [`ReplaySourceSpan`]s backed by primary segments wherever they
-//! exist and by `trds` Tardis segments across the uncovered gaps.
+//! When a primary archive has missing segments (or no archive at all) for a
+//! Tardis-covered venue whose capture colo is known, [`plan_replay_spans`]
+//! splits `[start_ns, end_ns)` into contiguous [`ReplaySourceSpan`]s backed by
+//! primary segments wherever they exist and by `trds` Tardis segments across
+//! the uncovered gaps, shifted forward by
+//! `get_latency_between_ns(tardis_colo, target_colo)` to simulate local capture
+//! in `target_colo`.
 
 use super::recorded_markets::market_dir_name;
 use super::tardis::find_tardis_market_dir;
@@ -11,12 +15,13 @@ use crate::avro_files::{discover_avro_files, parse_avro_file_name};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, SecondsFormat};
 use monte_core::{InstrumentId, Timestamp};
+use monte_engine::MarketDataPacket;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Venues whose Tardis collector sits in Tokyo (or Seoul for Upbit, matching
-/// Tokyo live capture latency) and may therefore be substituted into `tok`
-/// replays without cross-region lookahead bias.
+/// Tokyo live capture latency) and require zero timestamp shift when replayed
+/// into `tok`.
 pub const TOKYO_TARDIS_FALLBACK_VENUES: &[&str] = &[
     "BINANCE",
     "BITGET",
@@ -28,6 +33,9 @@ pub const TOKYO_TARDIS_FALLBACK_VENUES: &[&str] = &[
     "UPBIT",
 ];
 
+/// Known colos in the latency matrix.
+pub const KNOWN_COLOS: &[&str] = &["tok", "fal", "nova", "lon"];
+
 /// Small gaps between adjacent primary segments caused by live segment rotation
 /// (waiting for the next packet after the 15-minute boundary) are bridged as
 /// primary rather than spliced with Tardis.
@@ -37,6 +45,10 @@ const PRIMARY_ROTATION_TOLERANCE_NS: i64 = 5 * 1_000_000_000;
 /// segments) that triggers Tardis fallback when primary has at least one
 /// segment in the window.
 const MIN_EDGE_FALLBACK_GAP_NS: i64 = 1_000_000_000;
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,9 +62,98 @@ pub struct ReplaySourceSpan {
     pub source: ReplaySourceKind,
     pub start_ns: Timestamp,
     pub end_ns: Timestamp,
+    /// Receive-timestamp shift applied to simulate `target_colo` capture time
+    /// from the archive's capture colo (0 for primary or same-colo fallback).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub shift_ns: i64,
 }
 
-/// True when `instrument`'s venue is in [`TOKYO_TARDIS_FALLBACK_VENUES`].
+/// Return the physical capture colo where Tardis records `exchange`, or `None`
+/// if unmeasured/unknown.
+///
+/// Accepts either a Tardis exchange ID (e.g. `"coinbase"`, `"binance-futures"`,
+/// `"okex"`) or a canonical `monte` venue name (e.g. `"COINBASE"`, `"BINANCE"`,
+/// `"OKX"`), case-insensitively.
+///
+/// Note: `okex-swap` is mapped to `"tok"` (Asia), though measured Tardis
+/// `okex-swap` receive timestamps trail Tokyo live capture by ~49.5 ms.
+pub fn get_tardis_colo_for_exchange(exchange: &str) -> Option<&'static str> {
+    match exchange.trim().to_ascii_lowercase().as_str() {
+        "binance"
+        | "binance-futures"
+        | "bitget"
+        | "bitget-futures"
+        | "bybit"
+        | "bybit-spot"
+        | "gate"
+        | "gate-io"
+        | "gate-io-futures"
+        | "hyperliquid"
+        | "lighter"
+        | "okx"
+        | "okex"
+        | "okex-swap"
+        | "upbit" => Some("tok"),
+        "coinbase" => Some("nova"),
+        "kraken" | "polymarket" => Some("lon"),
+        _ => None,
+    }
+}
+
+/// Symmetric one-way network propagation latency in milliseconds between two
+/// colos, or `None` if either colo is unknown.
+///
+/// Values for `tok ↔ nova` (106 ms) and `tok ↔ lon` (112 ms) come from
+/// measured median BTC trade receive-time offsets between Tokyo live capture
+/// and Tardis (`coinbase` in Northern Virginia, `kraken` in London).
+pub fn get_latency_between_ms(colo0: &str, colo1: &str) -> Option<i64> {
+    let a = colo0.trim().to_ascii_lowercase();
+    let b = colo1.trim().to_ascii_lowercase();
+    if !KNOWN_COLOS.contains(&a.as_str()) || !KNOWN_COLOS.contains(&b.as_str()) {
+        return None;
+    }
+    if a == b {
+        return Some(0);
+    }
+    let pair = if a.as_str() < b.as_str() {
+        (a.as_str(), b.as_str())
+    } else {
+        (b.as_str(), a.as_str())
+    };
+    match pair {
+        ("fal", "lon") => Some(12),
+        ("fal", "nova") => Some(45),
+        ("fal", "tok") => Some(118),
+        ("lon", "nova") => Some(36),
+        ("lon", "tok") => Some(112),
+        ("nova", "tok") => Some(106),
+        _ => None,
+    }
+}
+
+/// Symmetric one-way network propagation latency in nanoseconds between two
+/// colos, or `None` if either colo is unknown.
+pub fn get_latency_between_ns(colo0: &str, colo1: &str) -> Option<i64> {
+    get_latency_between_ms(colo0, colo1).map(|ms| ms * 1_000_000)
+}
+
+/// Compute the receive-timestamp shift (in nanoseconds) to simulate capturing
+/// `instrument` in `target_colo` using Tardis's archive captured in
+/// `get_tardis_colo_for_exchange(venue)`.
+///
+/// Returns `None` if the instrument's venue has no known Tardis capture colo or
+/// `target_colo` is unknown.
+pub fn tardis_shift_ns_for_instrument(
+    instrument: &InstrumentId,
+    target_colo: &str,
+) -> Option<i64> {
+    let (venue, _) = instrument.as_str().split_once('.')?;
+    let tardis_colo = get_tardis_colo_for_exchange(venue)?;
+    get_latency_between_ns(tardis_colo, target_colo)
+}
+
+/// True when `instrument`'s venue is in [`TOKYO_TARDIS_FALLBACK_VENUES`] (zero
+/// timestamp shift for `tok`).
 pub fn allows_tardis_fallback(instrument: &InstrumentId) -> bool {
     let Some((venue, _)) = instrument.as_str().split_once('.') else {
         return false;
@@ -60,13 +161,32 @@ pub fn allows_tardis_fallback(instrument: &InstrumentId) -> bool {
     TOKYO_TARDIS_FALLBACK_VENUES.contains(&venue)
 }
 
-/// Coalesce contiguous spans from the same source in a provenance log.
+/// Shift every update's receive `timestamp` in `packet` by `shift_ns`, leaving
+/// `venue_timestamp` untouched.
+pub fn shift_packet_timestamps(packet: MarketDataPacket, shift_ns: i64) -> MarketDataPacket {
+    if shift_ns == 0 {
+        return packet;
+    }
+    let updates = packet
+        .into_updates()
+        .into_iter()
+        .map(|mut update| {
+            let shifted = (update.timestamp() as i128 + shift_ns as i128).max(0) as Timestamp;
+            update.set_timestamp(shifted);
+            update
+        })
+        .collect();
+    MarketDataPacket::new(updates)
+}
+
+/// Coalesce contiguous spans from the same source and shift in a provenance log.
 pub fn record_span(spans: &mut Vec<ReplaySourceSpan>, next: ReplaySourceSpan) {
     if next.start_ns >= next.end_ns {
         return;
     }
     if let Some(last) = spans.last_mut()
         && last.source == next.source
+        && last.shift_ns == next.shift_ns
         && next.start_ns <= last.end_ns
     {
         last.end_ns = last.end_ns.max(next.end_ns);
@@ -105,7 +225,7 @@ pub fn missing_tardis_fallback_message(
     )
 }
 
-/// Locate the primary market directory for a Tokyo-native venue under
+/// Locate the primary market directory for a Tardis-covered venue under
 /// `market_data_root`, or `Ok(None)` if this instrument has no primary capture.
 pub(crate) fn find_primary_market_dir(
     market_data_root: &Path,
@@ -118,10 +238,13 @@ pub(crate) fn find_primary_market_dir(
         "BINANCE" => &["binance/spot/events", "binance/usdm/events"],
         "BITGET" => &["bitget/spot/events", "bitget/perp/events"],
         "BYBIT" => &["bybit/spot/events", "bybit/linear/events"],
+        "COINBASE" => &["coinbase/events"],
         "GATE" => &["gate/spot/events", "gate/perp/events"],
         "HYPERLIQUID" => &["hyperliquid/events"],
+        "KRAKEN" => &["kraken/events"],
         "LIGHTER" => &["lighter/perp/events"],
         "OKX" => &["okx/spot/events", "okx/swap/events"],
+        "POLYMARKET" => &["polymarket/events"],
         "UPBIT" => &["upbit/events"],
         _ => return Ok(None),
     };
@@ -137,17 +260,20 @@ pub(crate) fn find_primary_market_dir(
     Ok(None)
 }
 
-/// Plan contiguous `(Primary | TardisFallback)` spans covering `[start_ns, end_ns)`.
+/// Plan contiguous `(Primary | TardisFallback)` spans covering `[start_ns, end_ns)`
+/// in target-colo time.
 ///
 /// Primary segments win wherever they exist. Uncovered gaps (missing segments
-/// or missing instrument archive) are assigned to `TardisFallback` and verified
-/// against `fallback_root` before returning.
+/// or missing instrument archive) are assigned to `TardisFallback` with
+/// `shift_ns` and verified against `fallback_root` at Tardis capture time
+/// `[gap_start - shift_ns, gap_end - shift_ns)`.
 pub(crate) fn plan_replay_spans(
     primary_root: &Path,
     fallback_root: &Path,
     instrument: &InstrumentId,
     start_ns: Timestamp,
     end_ns: Timestamp,
+    shift_ns: i64,
 ) -> Result<(Vec<ReplaySourceSpan>, Option<PathBuf>)> {
     let start_i64 = i64::try_from(start_ns).context("start_ts exceeds i64")?;
     let end_i64 = i64::try_from(end_ns).context("end_ts exceeds i64")?;
@@ -171,8 +297,8 @@ pub(crate) fn plan_replay_spans(
         let tardis_dir = verify_tardis_coverage(
             fallback_root,
             instrument,
-            start_i64,
-            end_i64,
+            start_i64.saturating_sub(shift_ns),
+            end_i64.saturating_sub(shift_ns),
             None,
         )?;
         return Ok((
@@ -180,6 +306,7 @@ pub(crate) fn plan_replay_spans(
                 source: ReplaySourceKind::TardisFallback,
                 start_ns,
                 end_ns,
+                shift_ns,
             }],
             Some(tardis_dir),
         ));
@@ -221,8 +348,8 @@ pub(crate) fn plan_replay_spans(
             let dir = verify_tardis_coverage(
                 fallback_root,
                 instrument,
-                cursor,
-                p_start,
+                cursor.saturating_sub(shift_ns),
+                p_start.saturating_sub(shift_ns),
                 cached_tardis_dir.as_deref(),
             )?;
             cached_tardis_dir = Some(dir);
@@ -230,12 +357,14 @@ pub(crate) fn plan_replay_spans(
                 source: ReplaySourceKind::TardisFallback,
                 start_ns: cursor as Timestamp,
                 end_ns: p_start as Timestamp,
+                shift_ns,
             });
         }
         spans.push(ReplaySourceSpan {
             source: ReplaySourceKind::Primary,
             start_ns: p_start as Timestamp,
             end_ns: p_end as Timestamp,
+            shift_ns: 0,
         });
         cursor = p_end;
     }
@@ -244,8 +373,8 @@ pub(crate) fn plan_replay_spans(
         let dir = verify_tardis_coverage(
             fallback_root,
             instrument,
-            cursor,
-            end_i64,
+            cursor.saturating_sub(shift_ns),
+            end_i64.saturating_sub(shift_ns),
             cached_tardis_dir.as_deref(),
         )?;
         cached_tardis_dir = Some(dir);
@@ -253,6 +382,7 @@ pub(crate) fn plan_replay_spans(
             source: ReplaySourceKind::TardisFallback,
             start_ns: cursor as Timestamp,
             end_ns: end_i64 as Timestamp,
+            shift_ns,
         });
     }
 

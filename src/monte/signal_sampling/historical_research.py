@@ -231,6 +231,7 @@ class HistoricalResearchClient:
                 instruments=instruments,
                 start_ns=win_start_ns,
                 end_ns=win_end_ns,
+                primary_colo=self.config.colo,
                 primary_catalog_root=self.config.catalog_root,
                 fallback_market_data_root=self.config.fallback_market_data_root,
                 fallback_catalog_root=self.config.fallback_catalog_root,
@@ -281,6 +282,7 @@ class HistoricalResearchClient:
 
         env: dict[str, str | Path] = {
             "MARKET_DATA_ROOT": self.config.market_data_root,
+            "MARKET_DATA_COLO": self.config.colo,
         }
         if self.config.fallback_market_data_root is not None:
             env["MARKET_DATA_FALLBACK_ROOT"] = self.config.fallback_market_data_root

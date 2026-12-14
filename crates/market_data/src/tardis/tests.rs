@@ -524,6 +524,7 @@ async fn tier_b_fallback_splices_missing_segments_and_tracks_provenance() {
             source: ReplaySourceKind::TardisFallback,
             start_ns: write_start_ns as u64,
             end_ns: write_end_ns as u64,
+            shift_ns: 0,
         }])
     );
 
@@ -544,5 +545,131 @@ async fn tier_b_fallback_splices_missing_segments_and_tracks_provenance() {
         "expected backfill command in error, got: {msg}"
     );
 }
+
+#[tokio::test]
+async fn cross_colo_tardis_fallback_shifts_coinbase_receive_timestamps_for_tok() {
+    use crate::replay::{
+        HistoricalReplayRun, ReplaySourceKind, ReplaySourceSpan, get_latency_between_ms,
+        get_latency_between_ns, get_tardis_colo_for_exchange, tardis_shift_ns_for_instrument,
+    };
+
+    assert_eq!(get_tardis_colo_for_exchange("coinbase"), Some("nova"));
+    assert_eq!(get_tardis_colo_for_exchange("COINBASE"), Some("nova"));
+    assert_eq!(get_tardis_colo_for_exchange("kraken"), Some("lon"));
+    assert_eq!(get_tardis_colo_for_exchange("binance-futures"), Some("tok"));
+    assert_eq!(get_tardis_colo_for_exchange("upbit"), Some("tok"));
+    assert_eq!(get_tardis_colo_for_exchange("unknown-ex"), None);
+
+    assert_eq!(get_latency_between_ms("tok", "nova"), Some(106));
+    assert_eq!(get_latency_between_ms("nova", "tok"), Some(106));
+    assert_eq!(get_latency_between_ms("tok", "lon"), Some(112));
+    assert_eq!(get_latency_between_ms("tok", "tok"), Some(0));
+    assert_eq!(get_latency_between_ms("tok", "mars"), None);
+
+    let instrument = InstrumentId::new("COINBASE.BTCUSD");
+    let expected_shift_ns = get_latency_between_ns("nova", "tok").unwrap();
+    assert_eq!(
+        tardis_shift_ns_for_instrument(&instrument, "tok"),
+        Some(expected_shift_ns)
+    );
+
+    let tmp = TempDir::new("fallback-coinbase-shift");
+    let datasets_root = tmp.0.join("datasets");
+    let primary_root = tmp.0.join("tok");
+    let fallback_root = tmp.0.join("trds");
+    fs::create_dir_all(&primary_root).unwrap();
+
+    let day_start_us: i64 = 1_796_083_200_000_000;
+    let write_start_ns = day_start_us * 1_000;
+    let write_end_ns = (day_start_us + 60_000_000) * 1_000;
+    let trade_venue_us = day_start_us + 5_000_000;
+    let trade_local_us = day_start_us + 5_040_000; // 40ms from venue in nova
+
+    let l2_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n\
+         coinbase,BTC-USD,{t0},{t0},true,bid,60000.0,1.0\n\
+         coinbase,BTC-USD,{t0},{t0},true,ask,60001.0,2.0\n",
+        t0 = day_start_us + 1_000_000,
+    );
+    let trades_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,id,side,price,amount\n\
+         coinbase,BTC-USD,{trade_venue_us},{trade_local_us},7,buy,60001.0,0.25\n",
+    );
+    write_gz(
+        &datasets_root.join("coinbase/incremental_book_L2/2026/12/01/BTC-USD.csv.gz"),
+        &l2_csv,
+    );
+    write_gz(
+        &datasets_root.join("coinbase/trades/2026/12/01/BTC-USD.csv.gz"),
+        &trades_csv,
+    );
+
+    let def = MarketDefinition {
+        schema_version: DEFINITION_SCHEMA_VERSION,
+        instrument: "COINBASE.BTCUSD".to_owned(),
+        tardis_exchange: TardisExchange::Coinbase,
+        tardis_symbol: "BTC-USD".to_owned(),
+        kind: MarketKind::Spot,
+        base: Some("BTC".to_owned()),
+        quote: Some("USD".to_owned()),
+    };
+    let config = BackfillConfig::for_definition(
+        fallback_root.join("tardis"),
+        format!("file://{}", datasets_root.display()),
+        write_start_ns,
+        write_end_ns,
+        Some(Duration::from_secs(900)),
+        def,
+        true,
+        false,
+    )
+    .unwrap();
+    run_backfill(config).await.unwrap();
+
+    let reader = HistoricalMarketDataReader::new(Some(primary_root))
+        .unwrap()
+        .with_fallback_market_data_root(Some(fallback_root))
+        .with_target_colo(Some("tok".to_owned()));
+    let run = HistoricalReplayRun::new(
+        reader,
+        [instrument.clone()],
+        (write_start_ns + expected_shift_ns) as u64,
+        (write_end_ns + expected_shift_ns) as u64,
+    )
+    .unwrap();
+
+    let packets = run.load_packet_stream().unwrap().collect::<Vec<_>>();
+    let mut found_shifted_trade = false;
+    for packet in &packets {
+        for update in packet.updates() {
+            if let MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(_)) =
+                &update.payload
+            {
+                // Receive timestamp shifted by +106ms; venue_timestamp untouched!
+                assert_eq!(
+                    update.timestamp(),
+                    (trade_local_us * 1_000 + expected_shift_ns) as u64
+                );
+                assert_eq!(
+                    update.header.venue_timestamp_ns,
+                    Some((trade_venue_us * 1_000) as u64)
+                );
+                found_shifted_trade = true;
+            }
+        }
+    }
+    assert!(found_shifted_trade, "expected shifted Coinbase trade");
+
+    assert_eq!(
+        run.provenance().get(&instrument),
+        Some(&vec![ReplaySourceSpan {
+            source: ReplaySourceKind::TardisFallback,
+            start_ns: (write_start_ns + expected_shift_ns) as u64,
+            end_ns: (write_end_ns + expected_shift_ns) as u64,
+            shift_ns: expected_shift_ns,
+        }])
+    );
+}
+
 
 
