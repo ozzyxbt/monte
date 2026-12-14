@@ -393,10 +393,10 @@ account read would quote as if flat. After clearing resting orders, startup
 reads the account and initializes position from it (feeding the Quoter's
 position limits, skew, and PnL starting position):
 
-- **Perps** (Perpl, Aftermath Perps, HelloTrade, Hyperliquid, Lighter, ATLAS, Based perps, Extended perps, OKX perps,
+- **Perps** (Perpl, Aftermath Perps, HelloTrade, Hyperliquid perps, Lighter, ATLAS, Based perps, Extended perps, OKX perps,
   Binance perps, Bybit linear, Travix): account position in the instrument.
-- **Spot** (KURU2, Crystal, Kraken, Extended spot, OKX spot, Binance spot, Based spot, Bybit
-  spot, Coinbase, Polymarket): account base balance minus `target_base_quantity` in `runtime.json`
+- **Spot & outcomes** (KURU2, Crystal, Kraken, Extended spot, OKX spot, Binance spot, Based spot, Bybit
+  spot, Coinbase, Polymarket, Hyperliquid HIP-4 outcomes): account base balance minus `target_base_quantity` in `runtime.json`
   (the base balance held when flat):
   - Fills move base balance by exact fill size, so restarts preserve inventory;
     quote deposits and price moves do not affect it.
@@ -410,7 +410,7 @@ position limits, skew, and PnL starting position):
   position.
 
 The read uses the same venue queries as wallet balances (HelloTrade
-`account_summary`, Hyperliquid `clearinghouseState`, Kraken `Balance`, Lighter
+`account_summary`, Hyperliquid `clearinghouseState` / `spotClearinghouseState`, Kraken `Balance`, Lighter
 `account`, ATLAS `getBalances` and `getPositions`, Extended `balance` / `positions` / `spot/balances`, OKX `balance` /
 `positions`, Binance and Based `/api/v3/account` or `/fapi/v2/account`, Bybit
 `wallet-balance` and `position/list`, Coinbase `accounts`, Polymarket

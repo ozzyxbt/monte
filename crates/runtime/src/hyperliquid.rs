@@ -72,10 +72,17 @@ pub fn build_hyperliquid_live_venue(
         .native_id
         .clone()
         .ok_or(RuntimeBuildError::MissingField("venue.native_id"))?;
-    // Validation keeps it a whole number in range.
-    let leverage = venue
-        .leverage
-        .ok_or(RuntimeBuildError::MissingField("venue.leverage"))? as u32;
+    let is_outcome = venue.is_outcome();
+    // Validation keeps leverage a whole number for perps and unset for outcomes.
+    let leverage = if is_outcome {
+        None
+    } else {
+        Some(
+            venue
+                .leverage
+                .ok_or(RuntimeBuildError::MissingField("venue.leverage"))? as u32,
+        )
+    };
     let network = hyperliquid_network(venue);
     let private_key_hex =
         strategy_key::from_env_named(venue_config.private_key_env()).map_err(venue_error)?;
@@ -103,7 +110,7 @@ pub fn build_hyperliquid_live_venue(
             venue.max_order_quantity,
             venue.max_order_quote_notional,
         ),
-        hyperliquid_order_rules(sz_decimals),
+        hyperliquid_order_rules(sz_decimals, is_outcome),
     ))
 }
 

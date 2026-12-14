@@ -64,7 +64,7 @@ and process layout.
 | Aftermath Perps (AFPERPS) | [✓](venues/market-data/aftermath-perps.md) | [✓](venues/order-entry/aftermath-perps.md) | Sui | Perpetual | Order by order |
 | Extended | [✓](venues/market-data/extended.md) | [✓](venues/order-entry/extended.md) | Starknet / Arc | Spot, perpetual | Levels |
 | Aerodrome / Aero Slipstream (SLIPSTREAM) | [✓](venues/market-data/slipstream.md) |  | Base, Elysium | Spot (AMM) | Levels, drawn from each pool |
-| Hyperliquid | [✓](venues/market-data/hyperliquid.md) | [✓](venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual | Levels |
+| Hyperliquid | [✓](venues/market-data/hyperliquid.md) | [✓](venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual, spot, prediction market | Levels |
 | Lighter | [✓](venues/market-data/lighter.md) | [✓](venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
 | ATLAS | [✓](venues/market-data/atlas.md) | [✓](venues/order-entry/atlas.md) | Off-chain | Spot, perpetual | Levels |
 | Based (Atlas) | [✓](venues/market-data/based.md) | [✓](venues/order-entry/based.md) | Zero | Spot, perpetual | Levels |
